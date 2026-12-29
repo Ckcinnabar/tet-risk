@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Match replay</title>
+<style>
+:root{--bg:#0d1119;--panel:#161c2a;--line:#2b3448;--text:#e9eef8;--dim:#93a0b8;--accent:#6cc5f0;--hot:#ff5a5f}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+main{max-width:1240px;margin:0 auto;padding:20px 16px 28px}
+header{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:center;justify-content:space-between;
+ border-bottom:1px solid var(--line);padding-bottom:12px}
+h1{font-size:22px;margin:0}
+select,button{font:inherit;color:var(--text);background:#202940;border:1px solid var(--line);border-radius:6px;padding:7px 13px;cursor:pointer}
+button:hover,select:hover{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.stage{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:16px 0}
+.side{background:var(--panel);border-radius:10px;padding:14px;min-width:0}
+.name{display:flex;justify-content:space-between;font-weight:600;font-size:17px;margin-bottom:8px}
+.badge{color:var(--accent);font-size:14px}
+canvas{display:block;max-width:100%;max-height:max(380px,calc(100vh - 300px));margin:0 auto}
+.src{display:flex;height:10px;border-radius:5px;overflow:hidden;background:#0a0d14;margin-top:12px}
+.legend{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:13px;color:var(--dim);margin-top:6px;min-height:42px}
+.legend i{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:5px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.bar input[type=range]{accent-color:var(--accent)}
+#seek{flex:1 1 260px}
+#turn{min-width:96px;color:var(--dim);font-variant-numeric:tabular-nums}
+label{display:flex;gap:8px;align-items:center;color:var(--dim)}
+.train{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-top:20px}
+.train[hidden]{display:none}
+.card{background:var(--panel);border-radius:10px;padding:14px}
+.card h2{font-size:15px;margin:0}.card p{margin:0 0 6px;font-size:13px;color:var(--dim)}
+.card svg{width:100%;height:auto;display:block}
+.card text{fill:var(--dim);font-size:11px}
+.wide{grid-column:1/-1;overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{text-align:right;padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+th{color:var(--dim);font-weight:400}th:first-child,td:first-child{text-align:left}
+.hint{color:var(--dim);font-size:13px;margin:12px 0 0}
+@media(max-width:820px){.stage{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Match replay</h1><select id="game" aria-label="Choose a game"></select></header>
+<div class="stage" id="stage"></div>
+<div class="bar">
+ <button id="play">Play</button><button id="back" aria-label="Previous turn">◀</button><button id="next" aria-label="Next turn">▶</button>
+ <input id="seek" type="range" min="0" value="0" aria-label="Turn"><span id="turn"></span>
+ <label>Speed<input id="speed" type="range" min="0" max="6" step="1" value="2"><span id="rate"></span></label>
+ <button id="big">Next big attack</button>
+</div>
+<p class="hint">Space plays or pauses; the left and right arrows change turns. Matches are turn-based: both sides place one piece per turn, and speed only affects playback.</p>
+<div class="train" id="train" hidden></div>
+</main>
+<script>
+"use strict";
+const GAMES = /*GAMES*/[];
+const TRAINING = /*TRAINING*/null;
+const COLOR = {I:"#3fc58f",O:"#cfae3c",T:"#b24fb4",S:"#94c63d",Z:"#f5434f",J:"#5f51bd",L:"#d0743b",G:"#5b6068"};
+const SPAWN = {I:[[-1,0],[0,0],[1,0],[2,0]],O:[[0,0],[1,0],[0,1],[1,1]],T:[[-1,0],[0,0],[1,0],[0,1]],
+ S:[[-1,0],[0,0],[0,1],[1,1]],Z:[[-1,1],[0,1],[0,0],[1,0]],J:[[-1,1],[-1,0],[0,0],[1,0]],L:[[1,1],[-1,0],[0,0],[1,0]]};
+const SOURCES = [["normal","Normal","#7f8ca6"],["tetris","Tetris","#3fc58f"],["spin","Spin","#d86be0"],
+ ["b2b","B2B","#f2b04b"],["combo","Combo","#5ab4f5"],["perfect_clear","Perfect Clear","#ff6d75"],["surge","Surge","#f6efc4"],["garbage","Garbage clear","#9a8cff"]];
+const RATES = [0.5,1,2,4,8,16,40];
+const LINES = ["","SINGLE","DOUBLE","TRIPLE","TETRIS"];
+const C = 24, W = 20*C + 24, H = 22*C + 8, BX = 5.2*C, BY = 2*C;   // 20 visible rows plus 2 above for spawning
+const $ = id => document.getElementById(id);
+const cells = (kind,rot) => SPAWN[kind].map(([x,y]) => {
+  if (kind !== "O") for (let i=0;i<rot;i++) [x,y] = [y,-x];
+  return [x,y];
+});
+
+let game, at = 0, phase = 0, playing = false, last = 0, totals = [];
+const sides = [0,1].map(() => {
+  const el = document.createElement("section");
+  el.className = "side";
+  el.innerHTML = '<div class="name"><span></span><span class="badge"></span></div><canvas></canvas><div class="src"></div><div class="legend"></div>';
+  $("stage").append(el);
+  const canvas = el.querySelector("canvas"), k = Math.max(1,Math.min(3,devicePixelRatio||1))*1.25;
+  canvas.width = W*k; canvas.height = H*k;
+  const ctx = canvas.getContext("2d");
+  ctx.scale(k,k);
+  return {el,ctx,canvas};
+});
+
+function tile(g,x,y,s,c) {
+  g.fillStyle = c; g.fillRect(x,y,s,s);
+  g.fillStyle = "#ffffff30"; g.fillRect(x,y,s,s*.12); g.fillRect(x,y,s*.12,s);
+  g.fillStyle = "#00000038"; g.fillRect(x,y+s*.88,s,s*.12); g.fillRect(x+s*.88,y,s*.12,s);
+  g.strokeStyle = "#00000040"; g.lineWidth = 1; g.strokeRect(x+s*.28,y+s*.28,s*.44,s*.44);
+}
+function mini(g,kind,cx,cy,s) {
+  if (!kind) return;
+  const p = cells(kind,0), xs = p.map(c=>c[0]), ys = p.map(c=>c[1]);
+  const mx = (Math.min(...xs)+Math.max(...xs)+1)/2, my = (Math.min(...ys)+Math.max(...ys)+1)/2;
+  p.forEach(([x,y]) => tile(g,cx+(x-mx)*s,cy-(y+1-my)*s,s,COLOR[kind]));
+}
+function text(g,s,x,y,size,color,align="left",weight=400) {
+  g.font = `${weight} ${size}px "Segoe UI",system-ui,sans-serif`;
+  g.fillStyle = color; g.textAlign = align; g.fillText(s,x,y);
+}
+function box(g,title,x,y,w,h) {
+  g.fillStyle = "#000"; g.fillRect(x,y,w,h);
+  g.strokeStyle = "#dfe6f2"; g.lineWidth = 1; g.strokeRect(x+.5,y+.5,w-1,h-1);
+  g.fillStyle = "#eef2fa"; g.fillRect(x,y,w,19);
+  text(g,title,x+5,y+14,13,"#10141d","left",600);
+}
+function callout(t) {
+  if (!t.lines) return "";
+  const parts = [];
+  if (t.sources.perfect_clear) parts.push("PERFECT CLEAR");
+  if (t.lines === 4) parts.push("TETRIS");
+  else if (t.spin) parts.push(`${t.kind}-SPIN${t.spin===1?" MINI":""} ${LINES[t.lines]}`);
+  if (t.sources.surge) parts.push(`SURGE ${t.sources.surge}`);
+  return parts.join(" + ");
+}
+
+function draw(s) {
+  const {ctx:g} = sides[s], turns = game.turns;
+  const t = turns[Math.min(at,turns.length-1)][s], before = at ? turns[at-1][s] : null;
+  const done = at >= turns.length || phase >= .72;       // after 72% show the board with the piece placed
+  const rows = at >= turns.length || done ? t.rows : before ? before.rows : [];
+  const sum = totals[Math.min(at + (done?1:0), turns.length)][s];
+  g.clearRect(0,0,W,H);
+  g.fillStyle = "#000"; g.fillRect(BX,BY,10*C,20*C);
+  g.strokeStyle = "#ffffff48"; g.lineWidth = 1; g.beginPath();
+  for (let i=1;i<10;i++) { g.moveTo(BX+i*C+.5,BY); g.lineTo(BX+i*C+.5,BY+20*C); }
+  for (let i=1;i<20;i++) { g.moveTo(BX,BY+i*C+.5); g.lineTo(BX+10*C,BY+i*C+.5); }
+  g.stroke();
+  const put = (x,y,c) => { if (y < 22) tile(g,BX+x*C,BY+(19-y)*C,C,c); };
+  rows.forEach((r,y) => { if (y<22) [...r].forEach((k,x) => { if (k!==".") put(x,y,COLOR[k]); }); });
+
+  if (!done) {
+    const path = t.path, end = path[path.length-1], shape = cells(t.kind,end[1]);
+    g.strokeStyle = COLOR[t.kind]; g.lineWidth = 1.5;
+    shape.forEach(([dx,dy]) => g.strokeRect(BX+(end[2]+dx)*C+3,BY+(19-end[3]-dy)*C+3,C-6,C-6));
+    const p = path[Math.min(path.length-1,Math.floor(phase/.62*path.length))];
+    cells(t.kind,p[1]).forEach(([dx,dy]) => put(p[2]+dx,p[3]+dy,COLOR[t.kind]));
+  }
+  g.strokeStyle = "#dfe6f2"; g.strokeRect(BX-.5,BY-.5,10*C+1,20*C+1);
+
+  // incoming garbage
+  const pending = done ? t.pending : before ? before.pending : 0;
+  g.fillStyle = "#ff5a5f"; g.fillRect(BX-8,BY+(20-Math.min(20,pending))*C,5,Math.min(20,pending)*C);
+
+  box(g,"HOLD",0,BY,BX-14,4*C);
+  mini(g,done ? t.hold : t.holdBefore,(BX-14)/2,BY+2.4*C,18);
+  const nx = BX+10*C+10;
+  box(g,"NEXT",nx,BY,W-nx,15.6*C);
+  [...t.next].forEach((k,i) => mini(g,k,nx+(W-nx)/2,BY+(2.3+i*2.9)*C,18));
+
+  const stat = (name,value,y,color="#e9eef8") => {
+    text(g,name,BX-16,y,13,"#93a0b8","right"); text(g,value,BX-16,y+21,19,color,"right",600);
+  };
+  stat("PIECES",sum.pieces,BY+8.3*C);
+  stat("ATTACK",sum.attack,BY+10.6*C);
+  stat("APP",sum.pieces ? (sum.attack/sum.pieces).toFixed(2) : "0.00",BY+12.9*C);
+  stat("SPINS",sum.spins,BY+15.2*C);
+  stat("INCOMING",pending,BY+17.5*C,pending ? "#ff7b80" : "#e9eef8");
+  const combo = done ? t.combo : before ? before.combo : 0, b2b = done ? t.b2b : t.keptB2B, surge = done ? t.surge : t.keptSurge;
+  text(g,"COMBO",nx+4,BY+16.8*C,13,"#93a0b8"); text(g,Math.max(0,combo-1),nx+4,BY+17.7*C,19,"#e9eef8","left",600);
+  if (b2b > 1) text(g,`B2B x${b2b}`,nx+4,BY+19.2*C,19,"#f2b04b","left",700);
+  if (surge) text(g,`SURGE ${surge}`,nx+4,BY+20.1*C,15,"#f6efc4","left",600);
+
+  if (done && at < turns.length) {
+    const name = callout(t), mid = BX+5*C;
+    if (name || t.attack) {
+      g.fillStyle = "#0a0d14d9"; g.fillRect(BX+1,BY+4.2*C,10*C-2,(name?2.7:1.5)*C);
+      if (name) text(g,name,mid,BY+5.4*C,name.length>18?13:18,"#fff","center",700);
+      if (t.attack) text(g,`+${t.attack}${t.sources.b2b?`  B2B x${t.b2b}`:""}`,mid,BY+(name?6.5:5.3)*C,18,"#6cc5f0","center",700);
+    }
+  }
+  if (at >= turns.length || (at === turns.length-1 && done)) {
+    const r = game.result, label = r==="draw" ? "DRAW" : r==="unfinished" ? "UNFINISHED" : +r===s ? "WIN" : "LOSE";
+    g.fillStyle = "#0a0d14c8"; g.fillRect(BX,BY+8*C,10*C,3*C);
+    text(g,label,BX+5*C,BY+10*C,32,label==="WIN"?"#6cc5f0":"#e9eef8","center",700);
+  }
+
+  const el = sides[s].el;
+  el.querySelector(".src").innerHTML = SOURCES.map(([k,,c]) =>
+    `<span style="width:${sum.attack?100*sum.sources[k]/sum.attack:0}%;background:${c}"></span>`).join("");
+  el.querySelector(".legend").innerHTML = SOURCES.map(([k,n,c]) => `<span><i style="background:${c}"></i>${n} ${sum.sources[k]}</span>`).join("");
+}
+
+function render() {
+  draw(0); draw(1);
+  $("seek").value = at;
+  $("turn").textContent = `${Math.min(at+1,game.turns.length)} / ${game.turns.length} turns`;
+  $("play").textContent = playing ? "Pause" : "Play";
+  $("rate").textContent = `${RATES[$("speed").value]} pieces/s`;
+}
+function go(n,ph=0) { at = Math.max(0,Math.min(game.turns.length-1,n)); phase = ph; render(); }
+function load(i) {
+  game = GAMES[i];
+  const zero = () => ({pieces:0,attack:0,spins:0,sources:Object.fromEntries(SOURCES.map(([k])=>[k,0]))});
+  totals = [[zero(),zero()]];
+  game.turns.forEach(turn => totals.push(turn.map((t,s) => {
+    const o = totals[totals.length-1][s];
+    return {pieces:o.pieces+1,attack:o.attack+t.attack,spins:o.spins+(t.spin&&t.lines&&t.lines<4?1:0),
+      sources:Object.fromEntries(SOURCES.map(([k])=>[k,o.sources[k]+t.sources[k]]))};
+  })));
+  sides.forEach(({el,canvas},s) => {
+    el.querySelector(".name span").textContent = game.names[s];
+    el.querySelector(".badge").textContent = `seed ${game.seed}`;
+    canvas.setAttribute("role","img"); canvas.setAttribute("aria-label",`Board of ${game.names[s]}`);
+  });
+  $("seek").max = game.turns.length-1;
+  go(0);
+}
+function frame(now) {
+  const dt = Math.min(200,now-last); last = now;
+  if (playing) {
+    phase += dt/1000*RATES[$("speed").value];
+    while (phase >= 1 && playing) {
+      if (at >= game.turns.length-1) { phase = .99; playing = false; } else { at++; phase -= 1; }
+    }
+    render();
+  }
+  requestAnimationFrame(frame);
+}
+function toggle() {
+  if (!playing && at === game.turns.length-1 && phase > .7) go(0);
+  playing = !playing; render();
+}
+$("play").onclick = toggle;
+$("back").onclick = () => { playing = false; go(phase > .72 ? at : at-1); };
+$("next").onclick = () => { playing = false; phase < .72 ? go(at,.99) : go(at+1,.99); };
+$("seek").oninput = e => go(+e.target.value);
+$("speed").oninput = render;
+$("game").onchange = e => load(+e.target.value);
+$("big").onclick = () => {
+  const n = game.turns.length;
+  for (let i=1;i<=n;i++) {
+    const j = (at+i)%n;
+    if (game.turns[j].some(t => t.attack >= 4 || (t.spin && t.lines > 1 && t.lines < 4))) {
+      go(j); playing = true; $("speed").value = 1; render(); return;
+    }
+  }
+};
+addEventListener("keydown",e => {
+  if (e.target.matches("select,input")) return;
+  if (e.code === "Space") { e.preventDefault(); if (!e.repeat) toggle(); e.target.blur?.(); }
+  if (e.code === "ArrowRight") $("next").click();
+  if (e.code === "ArrowLeft") $("back").click();
+});
+function chart(title,note,series,digits) {
+  const L=TRAINING.log, w=340,h=170,l=36,b=20,t=8, max=Math.max(1e-9,...series.flatMap(([k])=>L.map(r=>r[k])))*1.08;
+  const end=L[L.length-1].pieces, X=v=>l+(w-l-6)*v/end, Y=v=>t+(h-t-b)*(1-v/max);
+  const grid=[0,.5,1].map(f=>`<line x1="${l}" x2="${w-6}" y1="${Y(max*f)}" y2="${Y(max*f)}" stroke="#2b3448"/><text x="${l-5}" y="${Y(max*f)+4}" text-anchor="end">${(max*f).toFixed(digits)}</text>`).join("");
+  const lines=series.map(([k,,c])=>`<polyline fill="none" stroke="${c}" stroke-width="2" points="${L.map(r=>X(r.pieces).toFixed(1)+","+Y(r[k]).toFixed(1)).join(" ")}"/>`).join("");
+  const names=series.length>1?`<div class="legend" style="min-height:0">${series.map(([,n,c])=>`<span><i style="background:${c}"></i>${n}</span>`).join("")}</div>`:"";
+  return `<div class="card"><h2>${title}</h2><p>${note}</p><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="${title}">${grid}${lines}<text x="${l}" y="${h-4}">0</text><text x="${w-6}" y="${h-4}" text-anchor="end">${(end/1e6).toFixed(1)}M pieces</text></svg>${names}</div>`;
+}
+function training() {
+  const pc=v=>(100*v).toFixed(1)+"%", el=$("train");
+  el.innerHTML = chart("Attack per piece (APP)","Output during self-play",[["app","APP","#6cc5f0"]],2)
+   + chart("Skilled clears","Clears per 100 pieces",[["spins_per_100","All spins","#d86be0"],["tspins_per_100","T-spins only","#f2b04b"],["tetris_per_100","Tetris","#3fc58f"]],0)
+   + chart("B2B continuation","Share of Tetrises and spins that extend a B2B chain",[["b2b_rate","Continuation","#f2b04b"]],2)
+   + `<div class="card wide"><h2>Strength at each stage</h2><p>Validation games, ${TRAINING.results[0].games} per row; draws and unfinished games score half</p><table><tr><th>Model</th><th>Opponent</th><th>Score</th><th>95% interval</th><th>APP</th><th>Opponent APP</th><th>Spins / 100</th><th>T-spins / 100</th><th>Tetrises / 100</th><th>B2B kept</th><th>Mean longest B2B</th></tr>`
+   + TRAINING.results.map(r=>`<tr><td>${r.model}</td><td>${r.b}</td><td>${pc(r.score)}</td><td>${pc(r.interval[0])}–${pc(r.interval[1])}</td><td>${r.app.toFixed(3)}</td><td>${r.rival_app.toFixed(3)}</td><td>${r.spins.toFixed(1)}</td><td>${r.tspins.toFixed(1)}</td><td>${r.tetris.toFixed(1)}</td><td>${pc(r.b2b_rate)}</td><td>${r.b2b_longest.toFixed(1)}</td></tr>`).join("") + "</table></div>";
+  el.hidden = false;
+  document.title = document.querySelector("h1").textContent = "Training progress";
+}
+if (TRAINING) training();
+if (GAMES.length) {
+  GAMES.forEach((g,i) => $("game").add(new Option(`${g.names[0]} vs ${g.names[1]}, seed ${g.seed}`,i)));
+  load(0);
+  requestAnimationFrame(t => { last = t; frame(t); });
+} else {
+  $("stage").textContent = "No games. Create some with: uv run python -m eval.record planner attacker --open";
+}
+</script>
+</body>
+</html>

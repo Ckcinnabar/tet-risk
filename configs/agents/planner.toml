@@ -1,0 +1,19 @@
+# Versus planning opponent: beam search that accounts for attack, hold, and all-spin
+depth = 3   # pieces to search, including the current one; at most 4
+beam = 8
+
+[weights]
+attack = 4.0
+wasted_clear = -1.5     # per line cleared without sending attack
+holes = -4.0
+covered = -0.4
+bumpiness = -0.5
+height = -0.1
+danger = -0.8           # squared excess of (tallest column + incoming garbage) over danger_from
+danger_from = 12
+b2b = 1.0               # times the B2B bonus of the next difficult clear
+surge = 3.0             # per stored surge line; below attack, so releasing it pays off
+ready_rows = 0.6        # rows missing only the well cell, at most 4, times the availability of I
+spin_slot = 1.5         # lines clearable with a spin, times the availability of that piece
+soon = 0.6              # availability: in hand or preview = 1, left in this bag = soon, otherwise = later
+later = 0.3

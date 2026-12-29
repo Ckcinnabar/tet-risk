@@ -1,0 +1,5 @@
+# Planning opponent ported from TetrisAce (see THIRD_PARTY_NOTICES.md)
+# Features in order: lines, -holes, -total height, -bumpiness, -max height, filled cells in the bottom row
+weights = [0.9481040381414719, 0.4668841174303557, 3.568756643519398, 0.9788966330377158, 0.3617486819042927, 0.9340395691021516]
+beam = 5
+discount = 0.75

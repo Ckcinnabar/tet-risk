@@ -1,0 +1,19 @@
+# Main rules: TETR.IO TETRA LEAGUE (values from Triangle.js, unofficial; differences are listed in docs/design.md)
+all_spin = true
+tetrio_pieces = true    # SRS+ kicks, 180-degree turns, all-mini+ detection
+b2b = [0, 1]            # bonus of the n-th consecutive difficult clear; the last entry repeats
+surge_from = 5          # store surge from the n-th in a row, released when a normal clear breaks the chain; 0 = no surge
+surge_base = 4          # lines stored when surge starts, then +1 each time
+split_attack = true     # surge is sent in three batches, separate from the clear's own attack and the perfect clear
+perfect_clear = 5
+perfect_clear_b2b = 1   # a perfect clear always extends B2B, whatever the line count
+combo = [0]
+combo_multiplier = 0.25 # attack x (1 + 0.25 x combo), rounded down
+garbage_bonus = 1       # extra line when a Tetris or spin clears garbage
+opener = 14             # first n pieces: cancelling counts double while incoming garbage is at least the lines sent
+
+[attack]  # for clearing 0, 1, 2, 3, 4 lines
+normal = [0, 0, 1, 2, 4]
+mini = [0, 0, 1, 2, 10]       # spins by non-T pieces are always mini
+full = [0, 2, 4, 6, 10]
+full_other = [0, 0, 0, 0, 0]  # never occurs

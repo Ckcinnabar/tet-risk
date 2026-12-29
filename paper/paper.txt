@@ -1,0 +1,559 @@
+% Paste this whole file into main.tex on Overleaf. Default compiler (pdfLaTeX); no other files needed.
+\documentclass[conference]{IEEEtran}
+\IEEEoverridecommandlockouts
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{cite}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.16}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{ca}{RGB}{120,120,120}
+\definecolor{cb}{RGB}{0,114,178}
+\definecolor{cc}{RGB}{230,140,0}
+\definecolor{cd}{RGB}{0,140,100}
+\newcommand{\planner}{\texttt{planner}}
+\newcommand{\runin}[1]{\textit{#1}\hspace{0.5em}}
+
+\setlength{\tabcolsep}{4.5pt}
+
+\begin{document}
+
+\title{Self-Play Reinforcement Learning for a Versus Falling-Block Game: Rule Reproduction, a Planning Baseline, and Negative Results}
+
+\author{\IEEEauthorblockN{Kuan-Chen Chen}
+\IEEEauthorblockA{\href{mailto:kuan.chen1029@gmail.com}{kuan.chen1029@gmail.com}}}
+
+\maketitle
+
+\begin{abstract}
+We study whether a reinforcement learning agent that performs no search can beat an attack-aware planning opponent in a two-player falling-block game. We implement a versus engine with a bitmask board that follows a community reproduction of the TETR.IO (TETRA LEAGUE) rules, including spins, back-to-back (B2B) clears, surge, combos, and garbage. A value network evaluates afterstates and is trained by self-play with TD($\lambda$). The reward contains only attack lines and the game outcome; no technique receives a dedicated bonus. In paired matches of 2,000 games played to completion, a network with three layers of 512 units, trained on about 40 million pieces, wins 60.3\% of games (95\% interval 57.3--63.3\%) against a three-piece beam search. Three further changes, however, gave no clear improvement: practice boards containing T-spin Triples that fade out during training, a larger network that also sees the full board and preview order, and 10 million additional training pieces. The larger network wins only 52.1\% (49.0--55.2\%) against the smaller one. None of the final models played a T-spin Triple in the empty-board games for which we recorded spin details. We also document a design flaw that removes the outcome signal from self-play: when both sides share a random seed, games become exact mirrors. Because each configuration was trained with a single seed and the planner's weights are untuned, we do not claim that reinforcement learning is superior to planning.
+\end{abstract}
+
+\begin{IEEEkeywords}
+reinforcement learning, self-play, temporal-difference learning, afterstates, falling-block games, beam search
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Single-player falling-block games have long served as a testbed for approximate dynamic programming and reinforcement learning \cite{bertsekas1996,szita2006,thiery2009a,gabillon2013}. The usual single-player objective is to clear as many lines as possible. In the versus setting, players must instead turn line clears into attacks while handling the garbage sent by the opponent. An agent therefore has to balance board quality against attack timing, the upkeep of consecutive techniques, and defense.
+
+Modern versus rules also reward specific techniques. A T-spin Double, in which a T piece is rotated into a slot, clears only two lines but sends as much as a four-line clear. Consecutive difficult clears earn a B2B bonus, and consecutive clears of any kind build a combo that multiplies the attack. These techniques usually take several pieces to prepare, which makes them a suitable test of whether a one-step evaluation can learn long-term planning.
+
+Our main question is: \textbf{can a value network learned purely through self-play, with no search at decision time, beat a planning opponent?} We also examine whether the agent learns T-spins and B2B maintenance without a dedicated reward.
+
+Our contributions are:
+\begin{enumerate}
+\item A reproducible versus engine with TETR.IO-style spin detection, B2B, surge, combos, and garbage, checked against an independent implementation and 9,984 reference cases.
+\item A self-play training pipeline based on afterstate values and TD($\lambda$), whose reward contains only attack and outcome.
+\item A paired evaluation with swapped seats and a sequence-level bootstrap, including a full report of the changes that did not work.
+\item Documentation of mirror synchronization in self-play, and of agents that can execute a T-spin Triple but do not set one up on their own.
+\end{enumerate}
+
+\section{Related Work}
+
+\runin{Learning and control in falling-block games.} The offline version of the game is computationally hard \cite{demaine2003}. Many controllers score placements with a linear combination of hand-crafted board features, whose weights can be tuned with the cross-entropy method \cite{szita2006,thiery2009b}. Thiery and Scherrer review the design and evaluation of such controllers \cite{thiery2009a}, and Gabillon et al.\ show that approximate dynamic programming can also perform well \cite{gabillon2013}. This work focuses on the single-player game, unlike the two-player setting studied here.
+
+\runin{Self-play and temporal-difference learning.} TD($\lambda$) updates estimates using the difference between successive predictions \cite{sutton1988}. TD-Gammon trained a value network through self-play and reached a very high level in backgammon \cite{tesauro1995}; like our agent, it scores the positions that result from its moves. AlphaZero combines self-play with tree search \cite{silver2018}. Our approach is closer to TD-Gammon in that it uses no search at decision time.
+
+\runin{Planning-based programs.} TetrisAce \cite{tetrisace} is an open-source planning program for falling-block games. We port its placement evaluation and beam search as one baseline and implement a separate planning opponent that accounts for attack.
+
+\section{Environment and Rules}
+
+\subsection{Board, Placements, and Turns}
+
+The board is 10 cells wide with an internal height of 28, and each row is stored as an integer bitmask. Pieces come from a 7-bag generator, so every group of seven contains each piece exactly once. Players may hold a piece and can see the next five pieces.
+
+One decision corresponds to one final placement, including whether to use hold. Starting from the spawn position, we run a graph search over orientation, position, and spin class using left, right, down, and rotation moves. This finds placements that can only be reached by rotating into a slot. Rotation uses SRS+ kicks and supports 180-degree turns. In random games, a turn offers about 43 candidate placements on average.
+
+Play proceeds in synchronous turns in which each side places one piece. Each side first locks its piece and clears lines, and its attack cancels its own pending garbage. If no line was cleared, pending garbage enters the board, up to 8 lines per turn. Any remaining attack is then added to the opponent's queue. A player loses when a piece cannot spawn or the stack exceeds the upper limit.
+
+\subsection{Spin Detection}
+
+A spin requires the last successful move to be a rotation. For the T piece, at least three of the four diagonal neighbors of its center must be occupied. The spin is \emph{full} if both corners on the pointing side are occupied, or if the fifth kick was used to reach a vertical orientation; otherwise it is a \emph{mini}. Any other piece, or a T that fails the corner test, counts as a mini if it cannot move in any of the four directions after rotating.
+
+\subsection{Attack}
+
+\begin{table}[!t]
+\centering
+\caption{Base attack in lines for each type of clear.}
+\label{tab:attack}
+\footnotesize
+\begin{tabular}{lrrrr}
+\toprule
+Type & 1 line & 2 lines & 3 lines & 4 lines \\
+\midrule
+Normal & 0 & 1 & 2 & 4 \\
+Mini (including all non-T spins) & 0 & 1 & 2 & 10 \\
+Full T-spin & 2 & 4 & 6 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:attack} gives the base attack $B$. A \emph{difficult clear} is a four-line clear or any spin that clears lines. The B2B bonus is $b=1$ from the second consecutive difficult clear onward and $b=0$ otherwise. Let $c$ be the number of consecutive clears immediately before the current one. With $m=(B+b)(1+0.25c)$,
+\begin{equation}
+A =
+\begin{cases}
+\lfloor m \rfloor, & c \le 1,\\
+\lfloor \max\{m,\ \ln(1+1.25c)\} \rfloor, & c \ge 2.
+\end{cases}
+\label{eq:attack}
+\end{equation}
+For example, a four-line clear without B2B sends 4 lines at $c=0$ and 7 lines at $c=3$. The following rules also apply:
+\begin{itemize}
+\item \textbf{Surge:} the $n$-th consecutive difficult clear, for $n\ge5$, stores $4+(n-5)$ lines. A normal clear breaks the chain and releases them in three batches.
+\item \textbf{Perfect clear:} emptying the board sends 5 extra lines and increases the B2B count by one.
+\item \textbf{Garbage clear:} a four-line clear or spin that removes at least one garbage line sends 1 extra line.
+\item \textbf{Opener cancelling:} during the first 14 pieces, cancelling is doubled if pending garbage is at least the number of lines already sent.
+\end{itemize}
+
+The rule values come from the community library Triangle.js \cite{triangle}, not from official TETR.IO documentation. Several differences from the original game remain. Our environment is turn-based rather than real-time, with no gravity, lock delay, or time-dependent multiplier. The board height is 28 rather than 40, and there is no mechanism for spawning higher after a clear.
+
+\section{Method}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[
+ box/.style={draw,rounded corners=2pt,align=center,minimum height=9mm,minimum width=27mm,font=\small},
+ >={Stealth[length=2mm]},node distance=8mm and 8mm]
+\node[box] (e) {Versus engine};
+\node[box,right=of e] (p) {Enumerate\\placements};
+\node[box,right=of p] (f) {Afterstate\\features};
+\node[box,right=of f] (v) {Value network};
+\node[box,below=of v] (s) {Select placement};
+\node[box,below=of e] (d) {Self-play data};
+\node[box,below=of f] (t) {TD($\lambda$) update};
+\draw[->] (e)--(p); \draw[->] (p)--(f); \draw[->] (f)--(v); \draw[->] (v)--(s);
+\draw[->] (d)--(t); \draw[->] (e)--(d); \draw[->] (t.north east)--(v.south west);
+\draw[->] (s.south) -- ++(0,-6mm) -| ([xshift=-6mm]e.west) -- (e.west);
+\end{tikzpicture}
+\caption{System overview. Simulation runs on the CPU; the larger network is evaluated and updated on the GPU.}
+\label{fig:pipeline}
+\end{figure*}
+
+Fig.~\ref{fig:pipeline} summarizes the system.
+
+\subsection{Afterstate Values}
+
+Because the number of legal placements varies, we evaluate the state that follows each placement instead of predicting action probabilities. Let $s'(s,a)$ be the state after the agent locks its piece, clears lines, and cancels garbage, but before new garbage enters and before the opponent acts. The agent selects
+\begin{equation}
+\begin{aligned}
+a^{*}&=\arg\max_{a}\ \bigl[\,r(s,a)+V_\theta(s'(s,a))\,\bigr],\\
+r(s,a)&=0.05\times\text{attack lines}.
+\end{aligned}
+\label{eq:policy}
+\end{equation}
+The terminal value is $+1$ for a win, $-1$ for a loss, and 0 for a draw. Spins, B2B, and four-line clears have no dedicated reward; they are useful only through attack and the outcome.
+
+\subsection{TD($\lambda$) Targets}
+
+$V(s_t)$ excludes the attack reward of piece $t$ itself, so the target is
+\begin{equation}
+G_t=\gamma\left[r_{t+1}+(1-\lambda)V_\theta(s_{t+1})+\lambda G_{t+1}\right].
+\label{eq:td}
+\end{equation}
+If the game ends after piece $t$, $G_t$ is the terminal value. The last state of a game truncated by the turn limit is not treated as a draw and is not used for training. We minimize a Smooth L1 loss with Adam \cite{kingma2015}; Appendix~\ref{app:hyper} lists the hyperparameters.
+
+\subsection{Features and Networks}
+
+The basic input has 82 features. They describe column heights, holes and their cover, row and column transitions, bumpiness, and well depth; the number of lines each piece could clear with a spin; B2B, combo, and surge; pending garbage on both sides and the opponent's height; and the hold, current, and next pieces, the kinds of pieces later in the preview, and the kinds remaining in the current bag. Only information visible to the player is used. In particular, the hole position of pending garbage is hidden until it enters the board.
+
+The small network has two layers of 128 ReLU units and 27,265 parameters. The large network has three layers of 512 units. Its input adds the 240 cells of the bottom 24 rows and the order of the third to fifth preview pieces (21 inputs), for a total of 343 inputs and 701,953 parameters. The output layer of both networks is initialized to zero.
+
+\subsection{Self-Play}
+
+Training runs 256 games in parallel and collects 32 turns per update. In 75\% of new games the current network plays itself, and in 25\% it plays a past snapshot, whose data are not used for training. A snapshot is saved every 20 updates and the most recent 12 are kept.
+
+\runin{Avoiding mirror synchronization.} In an early version, both sides of a game shared the seeds for pieces and garbage. Once exploration decayed to zero, both sides ran the same network on the same input and made identical moves. At the end of that run, the two boards were identical in all 241 self-play games, about 52\% of games reached the training turn limit, and the outcome signal had almost vanished. We therefore give the two sides different seeds during training. Evaluation still uses the same piece sequence for both sides to reduce the effect of luck.
+
+\subsection{Practice Boards}
+
+To expose the agent to rare situations early, some training games start from randomly generated T-spin boards (Fig.~\ref{fig:boards}). Half of them are ready to use and half are missing a few cells. This changes only the starting state, not the rules or the reward. Every evaluation game starts from an empty board, except in the dedicated test of Section~\ref{sec:tst}.
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}[x=3.7mm,y=3.7mm]
+\newcommand{\cell}[3]{\fill[#3] (#1,#2) rectangle ++(1,1); \draw[white,line width=.5pt] (#1,#2) rectangle ++(1,1);}
+\begin{scope}
+\foreach \x in {0,1,2,3,5,6,7,8,9} {\cell{\x}{0}{black!35}}
+\foreach \x in {0,1,2,6,7,8,9} {\cell{\x}{1}{black!35}}
+\foreach \x in {5,6,7,8,9} {\cell{\x}{2}{black!35}}
+\foreach \x/\y in {4/0,3/1,4/1,5/1} {\cell{\x}{\y}{violet!65}}
+\draw[black!60] (0,0) rectangle (10,6);
+\node[font=\small] at (5,-1) {(a) T-spin Double};
+\end{scope}
+\begin{scope}[xshift=44mm]
+\foreach \x in {0,1,2,4,5,6,7,8,9} {\cell{\x}{0}{black!35} \cell{\x}{2}{black!35}}
+\foreach \x in {0,1,2,5,6,7,8,9} {\cell{\x}{1}{black!35}}
+\foreach \x in {0,1,2} {\cell{\x}{3}{black!35}}
+\foreach \x in {0,1,2,3} {\cell{\x}{4}{black!35}}
+\foreach \x/\y in {3/0,3/1,3/2,4/1} {\cell{\x}{\y}{violet!65}}
+\draw[black!60] (0,0) rectangle (10,6);
+\node[font=\small] at (5,-1) {(b) T-spin Triple};
+\end{scope}
+\end{tikzpicture}
+\caption{Examples of practice boards. Gray cells are already filled; purple cells show the T piece after it is rotated in. The Triple requires the fifth kick.}
+\label{fig:boards}
+\end{figure}
+
+\section{Baselines and Evaluation}
+
+\subsection{Baselines}
+
+\begin{itemize}
+\item \texttt{random} chooses uniformly among legal placements.
+\item \texttt{classic} uses a linear score of total height, cleared lines, holes, and bumpiness, and ignores attack.
+\item \texttt{attacker} is a hand-written one-piece evaluation that considers attack, dangerous height, and spin opportunities.
+\item \texttt{beam3} is a three-piece search ported from TetrisAce. Its weights were designed for 40-line races and ignore attack.
+\item \planner{} is our main planning opponent. It searches three pieces with a beam width of 8, uses hold, and accounts for attack, cancelling, B2B, and combos. Its weights were set by hand and \textbf{have not been tuned}.
+\end{itemize}
+
+\subsection{Protocol}
+
+Each piece sequence is played twice with the seats swapped. A win, draw, and loss score 1, 0.5, and 0. We compute 95\% intervals with 10,000 bootstrap resamples \cite{efron1979}, using the piece sequence as the resampling unit. Training, validation, and final testing use disjoint seed ranges. \textbf{All results in this paper come from validation seeds; the final test seeds have not been used.}
+
+Earlier evaluations stopped at 400 turns and counted unfinished games as draws. For the main results (Table~\ref{tab:main}) we removed this limit and played every game to completion, using 1,000 sequences, or 2,000 games, per matchup.
+
+Besides the win rate, we measure output as attack per piece (APP) and record four-line clears, T-spins, the B2B continuation rate, holes, and height, so that a high win rate cannot hide a deterioration in play style. The B2B continuation rate is the fraction of difficult clears that directly extend an existing B2B chain.
+
+\section{Results}
+
+\begin{table*}[!t]
+\centering
+\caption{Training configurations under the TETR.IO-style rules. All runs use training seed 0.}
+\label{tab:runs}
+\footnotesize
+\begin{tabular}{llrl}
+\toprule
+Model & Network & Pieces & Practice boards \\
+\midrule
+R1 & $2\times128$ & 10.0M & None \\
+R2 & $2\times128$ & 40.0M & 25\% for the first 18.0M pieces (Doubles only), then none \\
+R3 & $2\times128$ & 40.0M & 25\%, decreasing linearly to 0 at 20M; 40\% are Triples \\
+R4 & $3\times512$ & 40.0M & As R3; adds full board and preview order \\
+R4+ & $3\times512$ & 50.0M & R4 continued without practice boards at learning rate $10^{-4}$ \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table}[!t]
+\centering
+\caption{Main results: 1,000 sequences (2,000 games) per matchup with no practical turn limit. There were no draws. Win rates are for the agent on the left.}
+\label{tab:main}
+\footnotesize
+\begin{tabular}{lrrrr}
+\toprule
+Matchup & Wins--losses & Win rate & 95\% interval & Mean turns \\
+\midrule
+R2 vs \planner{} & 1130--870 & 56.5\% & 53.4--59.6\% & 222 \\
+R4 vs \planner{} & 1206--794 & \textbf{60.3\%} & 57.3--63.3\% & 186 \\
+R4+ vs \planner{} & 1138--862 & 56.9\% & 53.8--59.9\% & 227 \\
+\midrule
+R4 vs R2 & 1042--958 & 52.1\% & 49.0--55.2\% & 143 \\
+R4+ vs R2 & 1048--952 & 52.4\% & 49.3--55.6\% & 150 \\
+R4+ vs R4 & 990--1010 & 49.5\% & 46.3--52.6\% & 146 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Engine Checks}
+
+We compared the placement search with an independent, slower implementation on 2,400 random boards. All 16,800 searches agreed, including 3,057 spin placements. This check was run under the earlier SRS rules. The attack calculation also matched all 9,984 cases generated with Triangle.js.
+
+\subsection{Comparison of Baselines}
+
+\begin{table}[!t]
+\centering
+\caption{Baselines under the TETR.IO-style rules, with 150 sequences (300 games) each and a 400-turn limit. Scores are for the agent on the left.}
+\label{tab:base}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+Matchup & Score & 95\% interval & Unfinished \\
+\midrule
+\texttt{attacker} vs \texttt{classic} & 65.3\% & 58.0--72.7\% & 8.0\% \\
+\planner{} vs \texttt{attacker} & 98.7\% & 96.7--100\% & 0.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\planner{} is much stronger than the one-piece \texttt{attacker} (Table~\ref{tab:base}). Under our earlier rules, \texttt{beam3} scored only 7.9\% against \texttt{attacker} over 1,000 sequences. Beating \texttt{beam3} would therefore say little about reinforcement learning versus planning, and we use \planner{} as the main opponent.
+
+\subsection{Results under Earlier Rules}
+
+We first used custom rules in which the B2B bonus grew with the length of the chain and spins by any piece had high attack values. We trained two agents on about 10 million pieces each: the two sides shared seeds in run A and used different seeds in run B. Run B scored 68.2\% (62.8--73.3\%) against run A and 70.2\% (64.8--75.3\%) against \planner{}, both over 600 games.
+
+In run B's games against \planner{}, however, 52\% of its attack came from spins and 46\% from B2B, while four-line clears contributed only about 1\%. The agent had found a strategy of repeating small spins to maintain B2B, which reflects how generous the custom rules were. We therefore switched to TETR.IO-style rules and trained again. \textbf{Results under the two rule sets are not directly comparable.}
+
+\subsection{Main Results}
+
+Table~\ref{tab:runs} lists the training configurations and Table~\ref{tab:main} the main results. For R2, R4, and R4+, the lower end of the interval against \planner{} is above 50\%. Differences between the learned models are small, and all three of their intervals include 50\%.
+
+\begin{table}[!t]
+\centering
+\caption{Additional comparisons, with 300 sequences (600 games) each and a 400-turn limit.}
+\label{tab:other}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+Matchup & Score & 95\% interval & Unfinished \\
+\midrule
+R1 vs \planner{} & 40.8\% & 35.8--45.8\% & 15.7\% \\
+R2 vs R1 & 71.3\% & 66.3--76.3\% & 4.0\% \\
+R3 vs \planner{} & 50.8\% & 45.5--56.2\% & 12.3\% \\
+R3 vs R2 & 49.7\% & 44.2--55.3\% & 4.0\% \\
+R4 vs R3 & 54.5\% & 48.8--60.0\% & 3.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:other} shows that R2 is clearly stronger than R1. The two runs differ in the number of pieces, the schedules, and the use of practice boards, so the gain cannot be attributed to one factor. R3, which changes the practice-board schedule, shows no detectable difference from R2 in direct play. R4 changes both the network size and its input, so their effects cannot be separated either.
+
+\subsection{Learning Curves}
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=.47\textwidth,height=54mm,xlabel={Training pieces (millions)},ylabel={APP},xmin=0,xmax=40,ymin=0.1,ymax=0.75,grid=major,grid style={black!10},tick label style={font=\footnotesize},label style={font=\small},title={\small (a) Attack per piece},legend style={font=\footnotesize,at={(0.97,0.05)},anchor=south east,draw=none,fill=white}]
+\addplot[ca,thick] coordinates {(1,0.335)(3,0.440)(5,0.477)(7,0.511)(9,0.547)};
+\addplot[cb,thick] coordinates {(1,0.325)(3,0.444)(5,0.479)(7,0.504)(9,0.514)(11,0.525)(13,0.532)(15,0.548)(17,0.554)(19,0.566)(21,0.575)(23,0.580)(25,0.590)(27,0.600)(29,0.608)(31,0.617)(33,0.625)(35,0.636)(37,0.641)(39,0.651)};
+\addplot[cc,thick,dashed] coordinates {(1,0.325)(3,0.447)(5,0.481)(7,0.498)(9,0.514)(11,0.528)(13,0.536)(15,0.549)(17,0.558)(19,0.567)(21,0.575)(23,0.582)(25,0.590)(27,0.600)(29,0.611)(31,0.618)(33,0.626)(35,0.634)(37,0.640)(39,0.651)};
+\addplot[cd,thick] coordinates {(1,0.225)(3,0.365)(5,0.420)(7,0.458)(9,0.484)(11,0.508)(13,0.524)(15,0.543)(17,0.553)(19,0.570)(21,0.586)(23,0.599)(25,0.612)(27,0.625)(29,0.637)(31,0.649)(33,0.660)(35,0.672)(37,0.683)(39,0.693)};
+\legend{R1,R2,R3,R4}
+\end{axis}
+\end{tikzpicture}\hspace{6mm}
+\begin{tikzpicture}
+\begin{axis}[width=.47\textwidth,height=54mm,xlabel={Training pieces (millions)},ylabel={Continuation rate},xmin=0,xmax=40,ymin=0.1,ymax=0.75,grid=major,grid style={black!10},tick label style={font=\footnotesize},label style={font=\small},title={\small (b) B2B continuation}]
+\addplot[ca,thick] coordinates {(1,0.263)(3,0.318)(5,0.339)(7,0.348)(9,0.369)};
+\addplot[cb,thick] coordinates {(1,0.446)(3,0.403)(5,0.360)(7,0.373)(9,0.388)(11,0.393)(13,0.391)(15,0.400)(17,0.411)(19,0.411)(21,0.418)(23,0.418)(25,0.426)(27,0.426)(29,0.432)(31,0.435)(33,0.439)(35,0.443)(37,0.445)(39,0.441)};
+\addplot[cc,thick,dashed] coordinates {(1,0.380)(3,0.401)(5,0.360)(7,0.355)(9,0.377)(11,0.403)(13,0.415)(15,0.414)(17,0.416)(19,0.424)(21,0.435)(23,0.432)(25,0.436)(27,0.435)(29,0.444)(31,0.442)(33,0.446)(35,0.455)(37,0.454)(39,0.453)};
+\addplot[cd,thick] coordinates {(1,0.633)(3,0.608)(5,0.513)(7,0.466)(9,0.442)(11,0.431)(13,0.433)(15,0.422)(17,0.409)(19,0.419)(21,0.416)(23,0.426)(25,0.423)(27,0.421)(29,0.428)(31,0.426)(33,0.433)(35,0.430)(37,0.427)(39,0.431)};
+\end{axis}
+\end{tikzpicture}
+\caption{APP and B2B continuation rate during self-play, averaged over 2 million pieces. Only games that start from an empty board are counted. The opponent changes during training, so these curves do not measure strength directly.}
+\label{fig:curve}
+\end{figure*}
+
+\begin{figure}[!t]
+\centering
+\begin{tikzpicture}
+\begin{axis}[width=\columnwidth,height=60mm,xmode=log,log basis x=10,xlabel={Training pieces (log scale)},ylabel={Score against \planner{} (\%)},ymin=0,ymax=85,grid=major,grid style={black!10},tick label style={font=\footnotesize},label style={font=\small},legend style={font=\footnotesize,at={(0.03,0.97)},anchor=north west,draw=none,fill=white}]
+\addplot[black!50,densely dotted,thick,forget plot] coordinates {(100000,50)(50000000,50)};
+\addplot[ca,thick,mark=*,mark size=1.6pt] coordinates {(114688,0.0)(311296,0.0)(1015808,20.8)(3014656,27.5)(6012928,33.3)(10010624,44.2)};
+\addplot[cb,thick,mark=square*,mark size=1.6pt] coordinates {(114688,0.0)(311296,0.0)(1015808,14.2)(3014656,30.0)(6012928,35.0)(10010624,34.2)(18022400,43.3)(20004864,49.2)(40009728,70.8)};
+\addplot[cc,thick,dashed,mark=triangle*,mark size=2pt,mark options={solid}] coordinates {(114688,0.0)(311296,0.0)(1015808,16.7)(3014656,32.5)(6012928,32.5)(10010624,43.3)(20004864,44.2)(40009728,55.0)};
+\addplot[cd,thick,mark=diamond*,mark size=2pt] coordinates {(114688,0.0)(311296,0.0)(1015808,0.0)(3014656,8.3)(6012928,20.0)(10010624,25.0)(20004864,35.0)(40009728,71.7)};
+\legend{R1,R2,R3,R4}
+\end{axis}
+\end{tikzpicture}
+\caption{Score of intermediate models against \planner{}. Each point uses only 60 sequences (120 games) with a 400-turn limit, and most later points have an error of about 10 to 13 percentage points. The figure shows trends; Table~\ref{tab:main} gives the final values.}
+\label{fig:win}
+\end{figure}
+
+Fig.~\ref{fig:curve} shows that APP keeps rising during training, whereas the B2B continuation rate mostly stays slightly above 40\% in the second half. The large network learns more slowly at first and catches up only at around 20 million pieces. In Fig.~\ref{fig:win}, R4 improves markedly between 20 and 40 million pieces, yet continuing from 40 to 50 million brings no further gain (Table~\ref{tab:main}). The learning rate was held at its minimum during this continuation, so the result shows only that this particular way of continuing did not help.
+
+\subsection{Play Style}
+
+\begin{table*}[!t]
+\centering
+\caption{Play style over 60 sequences (120 games) against \planner{}. Four-line clears and T-spins are per 100 pieces. T-spin counts are for 1, 2, and 3 lines. Holes exclude garbage rows. R2--R4 use a 400-turn limit; R4+ has none.}
+\label{tab:style}
+\footnotesize
+\begin{tabular}{lrrrrrr}
+\toprule
+Model & APP & Four-line & T-spin & Mean holes & Max.\ height & T-spin counts \\
+\midrule
+R2 & 0.627 & 4.55 & 3.17 & 0.24 & 8.9 & 276/468/0 \\
+R3 & 0.602 & 4.13 & 3.29 & 0.27 & 9.5 & 306/474/0 \\
+R4 & 0.656 & 4.48 & 3.96 & 0.27 & 8.6 & 256/538/0 \\
+R4+ & 0.613 & 4.23 & 3.40 & 0.24 & 9.6 & 252/566/0 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+As Table~\ref{tab:style} shows, the agents use both four-line clears and T-spins rather than relying on only one of them. The maximum height is the height of the tallest column, averaged over turns. In a separate evaluation of 600 games against \planner{}, R4's attack came from four-line clears (28\%), spins (21\%), combos (16\%), normal clears (16\%), garbage clears (10\%), B2B (7\%), and surge (2\%). R4 made about 7.13 spin clears per 100 pieces, compared with 2.59 for \planner{}, and their B2B continuation rates were 39\% and 24\%.
+
+The learned agents do not keep a cleaner board than the planner. In the same games, \planner{} averaged about 0.10 to 0.13 holes, fewer than any learned model.
+
+\subsection{T-Spin Triples: Executed but Not Set Up}
+\label{sec:tst}
+
+\begin{table}[!t]
+\centering
+\caption{Share of ready practice boards on which the agent plays the corresponding T-spin within 14 pieces. Each entry uses 200 boards; the opponent starts from an empty board.}
+\label{tab:tst}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+Model & Training pieces & Triple & Double \\
+\midrule
+R2 & 40.0M & 34.0\% & 89.0\% \\
+\midrule
+R3 & 10.0M & 59.5\% & 94.0\% \\
+R3 & 20.0M & 48.5\% & 96.5\% \\
+R3 & 40.0M & 43.5\% & 88.5\% \\
+\midrule
+R4 & 10.0M & 54.0\% & 88.5\% \\
+R4 & 20.0M & 52.0\% & 92.0\% \\
+R4 & 40.0M & 41.5\% & 91.5\% \\
+\midrule
+\planner{} & -- & 43.5\% & 56.0\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+No final model in Table~\ref{tab:style} played a T-spin Triple. The final versions of R1--R4 also played none in their 600-game evaluations against \planner{}. The only exception we found is an intermediate version of R2 at 10.0 million pieces, which played about 0.006 Triples per 100 pieces over 200 games against \planner{}; practice boards were still in use at that point.
+
+To separate failure to execute from failure to prepare, we gave the agents boards that were already set up. Table~\ref{tab:tst} shows that they can execute a Triple on many of these boards, although the rate falls as practice boards are phased out. This suggests that the difficulty lies more in building the required shape from an empty board than in recognizing the final placement. Declining a Triple is not necessarily a mistake, because another placement may have a higher estimated value. We have not analyzed the cost of declining.
+
+\subsection{Computational Cost}
+
+\begin{table}[!t]
+\centering
+\caption{Network time per update, measured on synthetic data of fixed size (24,000 candidates per turn and 14,000 samples per update). Game simulation is excluded.}
+\label{tab:speed}
+\footnotesize
+\begin{tabular}{lrr}
+\toprule
+Network & GPU (s) & CPU (s) \\
+\midrule
+MLP, $2\times128$ & 0.35 & 0.96 \\
+MLP, $3\times512$ & 0.50 & 6.07 \\
+MLP, $3\times1024$ & 1.12 & -- \\
+CNN, 3 layers, 32 channels & 3.57 & -- \\
+CNN, 4 layers, 64 channels & 9.35 & -- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All experiments ran on a laptop with 20 CPU threads and an RTX 3060 Laptop GPU (6~GB). With the small network, most of the time is spent on CPU simulation and a GPU helps little overall. The network with three layers of 512 units benefits clearly (Table~\ref{tab:speed}). Training on 40 million pieces took about 84 minutes for R3 on the CPU and about 71 minutes for R4 with the GPU. The convolutional networks were timed only and have not been trained.
+
+\section{Discussion}
+
+\runin{Does the agent beat the planner?} In our setting, R2 and R4 both win more than half of their games against \planner{} without search. However, the planner's weights were set by hand under the earlier rules and never tuned for the new ones, and it searches only three pieces. The results show that the learned agents beat \emph{this} planner, not that reinforcement learning is better than planning in general.
+
+\runin{Why did several changes not help?} Neither a different practice-board schedule, a larger network, nor longer training clearly improved on R2. One possible explanation is that the bottleneck is neither network capacity nor information, but the fact that decisions compare only the states that follow a single placement. The value function must then carry all of the planning needed for Triples and long B2B chains. This remains a hypothesis. Too little training, too little exploration, and variation between training seeds are other possible causes.
+
+\runin{Rules shape strategy.} Under the earlier rules the agent mostly repeated small spins, while under the TETR.IO-style rules four-line clears again became a major source of attack. The agent does optimize the objective it is given, so reproducing the rules faithfully matters as much as improving the algorithm.
+
+\runin{Self-play needs broken symmetry.} Sharing random seeds reduces evaluation noise but can damage training. When the policy is deterministic and both sides receive the same input, self-play collapses into mirrored games. The comparison of runs A and B is consistent with this explanation, but with one training run each we cannot estimate the size of the effect.
+
+\section{Limitations}
+
+\begin{itemize}
+\item Each configuration has a single training seed, so the effect of a configuration cannot be separated from training randomness. The reported intervals reflect sampling of games only, not variation between training runs.
+\item \planner{} is untuned and does not represent the upper limit of planning methods.
+\item Some comparisons change several factors at once, such as R1 versus R2 and R3 versus R4.
+\item All results use validation seeds, which were reused to examine different models. The final test has not been run.
+\item The environment is turn-based with equal speed on both sides, and the rule values are unofficial. Results do not translate directly into strength on TETR.IO or against humans.
+\item The features include hand-designed detection of spin opportunities, and some runs use practice boards. The agents therefore do not discover these techniques entirely from scratch.
+\end{itemize}
+
+\section{Future Work}
+
+The next step is to combine the trained value network with beam search, so that the agent actually places the previewed pieces, and to compare search depths of 1, 3, and 5 pieces in terms of win rate, T-spin Triples, and B2B. If search helps, the values it produces could serve as training targets. In addition, \planner{} should be tuned, the main configurations repeated with at least three training seeds, and a single evaluation run on the held-out test seeds. Other planned experiments remove the B2B features, restrict the agent to straight drops, remove past snapshots, and vary the attack reward.
+
+\section{Conclusion}
+
+We built a versus falling-block engine and a self-play training pipeline whose reward contains only attack and outcome. The resulting agents use T-spins, four-line clears, and combos without any search. The best point estimate comes from a network with three layers of 512 units, which won 60.3\% of 2,000 games against a three-piece beam search. Adding Triple practice boards, enlarging the network, and training on 10 million more pieces produced no clearly detectable improvement, and no final model played a T-spin Triple in the empty-board games for which we recorded spin details. These results suggest testing multi-piece search at decision time before spending more on the same kind of training.
+
+\section*{Acknowledgment}
+The SRS+ kick tables and rule values are taken from Triangle.js, and \texttt{beam3} is ported from TetrisAce; both are released under the MIT License. Tetris and TETR.IO are names belonging to their respective owners, with whom this work is not affiliated.
+
+\appendices
+\section{Hyperparameters and Reproducibility}
+\label{app:hyper}
+
+\begin{table}[!t]
+\centering
+\caption{Model labels, names in the code, and training versions.}
+\footnotesize
+\begin{tabular}{llll}
+\toprule
+Label & Name & Commit & Rules \\
+\midrule
+A & \texttt{first} & \texttt{e6ca273} & Earlier custom rules \\
+B & \texttt{second} & \texttt{f860a36} & Earlier custom rules \\
+R1 & \texttt{tetrio1} & \texttt{6969974} & TETR.IO style \\
+R2 & \texttt{tetrio2} & \texttt{55593b3} & TETR.IO style \\
+R3 & \texttt{tetrio3} & \texttt{a8f0e1b} & TETR.IO style \\
+R4 & \texttt{tetrio4} & \texttt{7d1edc3} & TETR.IO style \\
+R4+ & \texttt{tetrio4-50M} & \texttt{bf27457} & TETR.IO style \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\caption{Training hyperparameters shared by R1--R4.}
+\footnotesize
+\begin{tabular}{ll}
+\toprule
+Parameter & Value \\
+\midrule
+Parallel games & 256 \\
+Turns per update & 32 \\
+Epochs per batch & 2 \\
+Minibatch size & 1,024 \\
+Learning rate & $10^{-3}$, linear to $10^{-4}$ \\
+Attack reward & 0.05 per line \\
+Snapshot interval & 20 updates \\
+$\gamma$ & 0.98 \\
+$\lambda$ & 0.8 \\
+Exploration rate & 0.03, linear to 0 \\
+Smooth L1 $\beta$ & 0.5 \\
+Gradient clipping & 1.0 \\
+Training turn limit & 300 \\
+Snapshot pool & 12 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering
+\caption{Hand-set weights of \planner{}. Availability is 1 if the piece is in hand or in the preview, 0.6 if it remains in the current bag, and 0.3 otherwise.}
+\footnotesize
+\begin{tabular}{lr}
+\toprule
+Term & Weight \\
+\midrule
+Attack line & 4.0 \\
+Line cleared without attack & $-1.5$ \\
+Hole & $-4.0$ \\
+Cell covering a hole & $-0.4$ \\
+Bumpiness & $-0.5$ \\
+Mean height & $-0.1$ \\
+Squared height above 12 & $-0.8$ \\
+Next B2B bonus & 1.0 \\
+Stored surge line & 3.0 \\
+Ready well row $\times$ availability & 0.6 \\
+Spin-clearable lines $\times$ availability & 1.5 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Training seeds are below 5,000,000, validation seeds start at 5,000,000, and final test seeds start at 10,000,000. Table~\ref{tab:main} uses validation seeds 5,000,000 to 5,000,999 and evaluation commit \texttt{5d2684c}. The software uses Python 3.12, NumPy, Numba, and PyTorch 2.16.
+
+\begin{thebibliography}{00}
+\bibitem{bertsekas1996} D. P. Bertsekas and J. N. Tsitsiklis, \textit{Neuro-Dynamic Programming}. Belmont, MA, USA: Athena Scientific, 1996.
+\bibitem{szita2006} I. Szita and A. L\H{o}rincz, ``Learning Tetris using the noisy cross-entropy method,'' \textit{Neural Comput.}, vol. 18, no. 12, pp. 2936--2941, 2006.
+\bibitem{thiery2009a} C. Thiery and B. Scherrer, ``Building controllers for Tetris,'' \textit{ICGA J.}, vol. 32, no. 1, pp. 3--11, 2009.
+\bibitem{gabillon2013} V. Gabillon, M. Ghavamzadeh, and B. Scherrer, ``Approximate dynamic programming finally performs well in the game of Tetris,'' in \textit{Adv. Neural Inf. Process. Syst.}, vol. 26, 2013, pp. 1754--1762.
+\bibitem{demaine2003} E. D. Demaine, S. Hohenberger, and D. Liben-Nowell, ``Tetris is hard, even to approximate,'' in \textit{Proc. Comput. Combinatorics (COCOON)}, LNCS vol. 2697, 2003, pp. 351--363.
+\bibitem{thiery2009b} C. Thiery and B. Scherrer, ``Improvements on learning Tetris with cross entropy,'' \textit{ICGA J.}, vol. 32, no. 1, pp. 23--33, 2009.
+\bibitem{sutton1988} R. S. Sutton, ``Learning to predict by the methods of temporal differences,'' \textit{Mach. Learn.}, vol. 3, pp. 9--44, 1988.
+\bibitem{tesauro1995} G. Tesauro, ``Temporal difference learning and TD-Gammon,'' \textit{Commun. ACM}, vol. 38, no. 3, pp. 58--68, 1995.
+\bibitem{silver2018} D. Silver \textit{et al.}, ``A general reinforcement learning algorithm that masters chess, shogi, and Go through self-play,'' \textit{Science}, vol. 362, no. 6419, pp. 1140--1144, 2018.
+\bibitem{tetrisace} realnoob007, ``TetrisAce,'' GitHub repository, commit fcc8282. [Online]. Available: \url{https://github.com/realnoob007/TetrisAce}
+\bibitem{triangle} halp1, ``Triangle.js,'' GitHub repository, commit 3d1be49. [Online]. Available: \url{https://github.com/halp1/triangle}
+\bibitem{kingma2015} D. P. Kingma and J. Ba, ``Adam: A method for stochastic optimization,'' in \textit{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2015.
+\bibitem{efron1979} B. Efron, ``Bootstrap methods: Another look at the jackknife,'' \textit{Ann. Statist.}, vol. 7, no. 1, pp. 1--26, 1979.
+\end{thebibliography}
+
+\end{document}

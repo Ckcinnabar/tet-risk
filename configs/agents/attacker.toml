@@ -1,0 +1,13 @@
+# Hand-written versus heuristic
+attack = 4.0
+wasted_clear = -1.5     # per line cleared without sending attack
+holes = -4.0
+covered = -0.4          # per filled cell covering a hole
+bumpiness = -0.5        # ignores the deepest well
+height = -0.1           # mean column height
+danger = -0.8           # squared excess of (tallest column + incoming garbage) over danger_from
+danger_from = 12
+b2b = 1.0               # times the B2B bonus of the next difficult clear
+surge = 3.0             # per stored surge line; below attack, so releasing it pays off
+ready_rows = 0.6        # rows missing only the well cell, at most 4
+spin_slot = 0.8         # lines the held or next piece could clear with a spin

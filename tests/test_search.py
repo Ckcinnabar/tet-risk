@@ -5,7 +5,7 @@ from agents import make_agent
 from agents.encode import COUNT, NAMES, expand_one, look_at
 from agents.features import heights
 from agents.net import save_model
-from agents.search import _expand, _guess_unseen, search_many, start
+from agents.search import _expand, _guess_unseen, grade_many, search_many, start
 from engine.match import Match, step_kernel
 from engine.pieces import KIND
 from engine.rules import INFO_SIZE
@@ -149,3 +149,41 @@ def test_batched_search_equals_the_single_agent(model, depth):
         agent.rng.row = holes[s]
         moves = expand_one(players[s], players[s ^ 1], agent.rules.params)[0]
         assert moves[pick].tolist() == agent.choose(players[g:g + 2], s - g).tolist()
+
+
+def test_grades_rank_placements_like_the_search(model):
+    """With a beam wide enough to drop nothing, the best graded placement is the one the search picks."""
+    agent = make_agent(f"net:{model}")
+    params, net, wide, paired = agent.rules.params, agent.model, 6000, 0
+    for players in positions(24):
+        moves, attack, _ = expand_one(players[0], players[1], params)
+        holes = np.full((2 * len(moves), 2), 3)
+        grades = grade_many(np.tile(players, len(moves)), np.arange(len(moves)), params, lambda x, _: net.value(x),
+                            0.05, 0.98, 2, wide, holes)
+        best = search_many(players, params, lambda x, _: net.value(x), 0.05, 0.98, 2, wide, holes[:2])[0]
+        total = 0.05 * attack + grades
+        assert total[best] == pytest.approx(total.max(), abs=1e-6)
+        paired += int(np.argmax(total) == best)
+    assert paired >= 20  # the rest are ties between different orders
+
+
+def test_grade_of_depth_one_is_the_network(model):
+    agent = make_agent(f"net:{model}")
+    for players in positions(10):
+        moves, _, x = expand_one(players[0], players[1], agent.rules.params)
+        grades = grade_many(np.tile(players, len(moves)), np.arange(len(moves)), agent.rules.params,
+                            lambda f, _: agent.model.value(f), 0.05, 0.98, 1, 4, np.zeros((2 * len(moves), 1), int))
+        assert grades == pytest.approx(agent.model.value(x), abs=1e-6)
+
+
+def test_grade_of_a_lost_position_is_the_loss(blank):
+    agent = make_agent(f"net:{blank}")
+    players = positions(1)[0]
+    players[0]["board"][:] = 0
+    players[0]["board"][:19] = 0b0111111111  # one column open, so twenty more rows push the stack out
+    players[0]["g_amount"][:], players[0]["g_count"] = 0, 1
+    players[0]["g_amount"][0] = 20
+    moves, _, _ = expand_one(players[0], players[1], agent.rules.params)
+    grades = grade_many(np.tile(players, len(moves)), np.arange(len(moves)), agent.rules.params,
+                        lambda x, _: agent.model.value(x), 0.05, 0.98, 4, 8, np.zeros((2 * len(moves), 4), int))
+    assert grades.min() < -0.9 and grades.min() >= -1

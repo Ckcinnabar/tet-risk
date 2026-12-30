@@ -11,7 +11,7 @@ Win first, and produce the highest output that winning allows. B2B, spins, Tetri
 | Time | Turn-based; both sides place one piece per turn | Separates decision quality from speed |
 | Randomness | Same pieces for both sides in evaluation, different seeds per side in training | Lowers evaluation noise; shared seeds in training make self-play mirror itself |
 
-This project does not connect to any online game, capture the screen, or send key presses to other programs.
+The code in this repository trains and evaluates agents offline. It does not connect to online games, capture the screen, or send key presses to other programs.
 
 ## Engine
 
@@ -106,6 +106,10 @@ New features are always appended after the existing ones, so older models keep l
 
 **Danger boards** (`configs/train/danger.toml`). Another 25% of games start with one side, or half of the time both sides, on a stack 12–18 rows high made of garbage batches and a few uneven rows, sometimes with more garbage on its way. The aim is to practise digging out and to learn how bad such boards are. The share falls linearly to zero at 80% of training. There is no reward for surviving or clearing lines.
 
+**Look-ahead distillation** (`src/train/distill.py`, `configs/train/distill.toml`). A separate experiment that starts from a finished network. The network with search grades several placements of the same position, and a copy without search learns those grades. It made the network weaker; see [results.md](results.md).
+
+Settings of the self-play runs:
+
 | Parameter | Value |
 | --- | --- |
 | Parallel games / turns per update | 256 / 32 |
@@ -120,9 +124,9 @@ Games are simulated on the CPU with Numba. The large network runs on the GPU.
 
 ## Evaluation
 
-- Every piece sequence is played twice with the seats swapped.
+- Every piece sequence is played twice with the seats swapped. In practice the two games of a pair are identical with the sides exchanged, because both sides get the same pieces and garbage holes and no agent depends on its seat, so the second game adds no information.
 - A win scores 1, a draw or unfinished game 0.5, and a loss 0. Games are played to a decision; a limit of 100,000 turns only guards against endless games.
-- The 95% intervals are bootstrapped over piece sequences, not single games, because the two swapped games are correlated.
+- The 95% intervals are bootstrapped over piece sequences, not single games, because the two swapped games are not independent.
 - Besides the win rate, evaluation records APP, attack sources, Tetrises and spins per 100 pieces, and the B2B continuation rate.
 
 | Use | First seed | Rule |

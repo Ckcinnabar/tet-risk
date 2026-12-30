@@ -142,12 +142,15 @@ LEFT, RIGHT, DOWN, CW, CCW, HALF = range(6)
 
 
 @njit(cache=True)
-def _walk(b, kind, all_spin, goal, parent, action):
-    """Breadth-first search over (position, spin); writes parent and action. Returns whether goal was reached."""
+def _walk(b, kind, all_spin, goal, parent, action, start, sonic):
+    """Breadth-first search over (position, spin) from start; writes parent and action. Returns whether goal was reached.
+
+    With sonic, down goes all the way to the floor.
+    """
     plus = 1 if all_spin == 2 else 0
     queue = np.empty(_STATES * 3, dtype=np.int64)
-    start = (SPAWN_Y * WIDTH + SPAWN_X) * 3
-    if not fits(b, kind, 0, SPAWN_X, SPAWN_Y):
+    rot, rest = divmod(start // 3, HEIGHT * WIDTH)
+    if not fits(b, kind, rot, rest % WIDTH, rest // WIDTH):
         return False
     parent[start] = start
     queue[0] = start
@@ -166,6 +169,8 @@ def _walk(b, kind, all_spin, goal, parent, action):
                 ny = y - (key == DOWN)
                 if not fits(b, kind, rot, nx, ny):
                     continue
+                while sonic and key == DOWN and fits(b, kind, rot, nx, ny - 1):
+                    ny -= 1
             elif kind == O:
                 if not plus:
                     continue
@@ -191,16 +196,17 @@ def _walk(b, kind, all_spin, goal, parent, action):
     return False
 
 
-def find_path(b, kind, move, all_spin):
+def find_path(b, kind, move, all_spin, start=(0, SPAWN_X, SPAWN_Y), sonic=False):
     """Shortest key path to a placement (rotation, x, y, spin), int64[n, 4]: key, rotation, x, y.
 
-    The first row is the spawn position (key -1). Returns an empty array if unreachable.
+    The first row is the start position (key -1). Returns an empty array if unreachable. start is (rotation, x, y);
+    with sonic, one press of down drops the piece to the floor, as with instant soft drop.
     """
     rot, x, y, spin = (int(v) for v in move)
     goal = ((rot * HEIGHT + y) * WIDTH + x) * 3 + spin
     parent = np.full(_STATES * 3, -1, dtype=np.int64)
     action = np.full(_STATES * 3, -1, dtype=np.int64)
-    if not _walk(b, kind, all_spin, goal, parent, action):
+    if not _walk(b, kind, all_spin, goal, parent, action, ((start[0] * HEIGHT + start[2]) * WIDTH + start[1]) * 3, sonic):
         return np.empty((0, 4), dtype=np.int64)
     out, node = [], goal
     while True:

@@ -8,3 +8,4 @@ dist/
 
 # Private notes and originals, never published
 local/
+node_modules/

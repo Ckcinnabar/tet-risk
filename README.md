@@ -20,7 +20,7 @@ The strongest network has three layers of 512 units and was trained on 40 millio
 | `tetrio2` (small network) vs `planner` | 1130–870 | 56.5% | 53.4–59.6% |
 | `tetrio4` vs `tetrio2` | 1042–958 | 52.1% | 49.0–55.2% |
 
-Each matchup is 1,000 piece sequences played twice with the seats swapped, always to a decision.
+Each matchup is 1,000 piece sequences, always played to a decision. The counts include a second game with the seats swapped, which turned out to repeat the first exactly.
 
 - The reward contains only attack and the outcome. T-spins, B2B, and Tetrises get no bonus of their own.
 - A larger network, T-spin Triple practice boards, 10 million extra pieces, a view of the opponent's board (`tetrio5`), and practice on dangerous boards (`tetrio6`) gave **no clear improvement**. None of them scored above `tetrio4`'s 60.3% against the planner.
@@ -70,7 +70,7 @@ Evaluate two agents against each other:
 uv run python -m eval net:models/tetrio4.npz planner --pairs 100
 ```
 
-Available agents are `random`, `classic`, `attacker`, `beam3`, `planner`, `net:MODEL_FILE`, and `search5x16:MODEL_FILE`.
+Available agents are `random`, `classic`, `attacker`, `beam3`, `planner`, `tetrio8` (the strongest: `search5x32:models/tetrio4.npz`), `net:MODEL_FILE`, and `search5x16:MODEL_FILE`.
 
 Train your own, then build a replay page of its progress:
 

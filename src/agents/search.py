@@ -254,6 +254,52 @@ def search_many(players, params, value, attack_reward, gamma, depth, beam, holes
     return best
 
 
+def grade_many(players, picks, params, value, attack_reward, gamma, depth, beam, holes, loss=-1.0):
+    """What each placement is worth after looking depth pieces ahead, the placement itself included.
+
+    players holds one pair per question: the player to grade and the opponent. picks are their move indices.
+    Returns the discounted reward after the placement plus the discounted value of the last state, which is what the
+    value network should answer for the state right after the placement. A path that always dies ends in loss.
+    """
+    seats = len(players)
+    boards = np.zeros((seats, beam, HEIGHT), dtype=np.int64)
+    nodes = np.zeros((seats, beam, FIELDS), dtype=np.int64)
+    queues, rests = np.empty((seats, PREVIEW + 3), dtype=np.int64), np.empty(seats, dtype=np.int64)
+    for s, p in enumerate(players):
+        board, node, queues[s], rests[s] = start(p)
+        boards[s, 0], nodes[s, 0] = board[0], node[0]
+    mine = np.arange(0, seats, 2)
+    gains, best = np.zeros((seats, beam)), np.zeros(seats, dtype=np.int64)
+    widths = (np.arange(seats) % 2 == 0).astype(np.int64)
+    rival = np.arange(seats) ^ 1
+    tall, seen = _look(players, params)
+    pending = players["g_amount"].sum(axis=1)
+    limit = np.where(players["hold"] >= 0, depth, min(depth, PREVIEW - 1))
+    grades = np.zeros(seats)
+    for ply in range(depth):
+        widths[limit <= ply] = 0
+        offsets, parents, new_boards, new_nodes, attacks, x = _expand_many(
+            boards, nodes, widths, ply, queues, rests, players["pieces"].copy(), holes[:, ply].copy(),
+            tall[rival], pending[rival], players["sent"].copy(), seen[rival], params)
+        if ply == 0:
+            at = offsets[mine] + picks
+            if (at >= offsets[mine + 1]).any():
+                raise ValueError("there is no such placement")
+            boards[mine, 0], nodes[mine, 0] = new_boards[at], new_nodes[at]
+            grades[mine] = value(x[at], np.arange(len(at) + 1))
+            continue
+        scale = gamma ** ply
+        dead = (widths > 0) & (np.diff(offsets) == 0)
+        grades[dead] = gains[dead, 0] + scale * loss
+        rewards, values = scale * attack_reward * attacks, scale * value(x, offsets).astype(np.float64)
+        alive = np.flatnonzero(np.diff(offsets))
+        if len(alive):
+            seat = np.repeat(np.arange(seats), np.diff(offsets))
+            grades[alive] = np.maximum.reduceat(gains[seat, parents] + rewards + values, offsets[alive])
+        _select_many(offsets, parents, new_boards, new_nodes, rewards, values, boards, nodes, gains, widths, best)
+    return grades[mine]
+
+
 class SearchAgent:
     def __init__(self, rules, path, depth=5, beam=16):
         if not 1 <= depth <= PREVIEW or beam < 1:

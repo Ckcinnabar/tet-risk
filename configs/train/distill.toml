@@ -1,0 +1,21 @@
+rules = "tetrio"
+# questions
+games = 256             # parallel games between copies of the starting network
+max_turns = 400
+warm_up = 80            # turns played before the first question, so openings are not overrepresented
+every = 4               # turns between questions
+seats = 64              # players asked about each time
+top = 4                 # best placements by the starting network
+other = 2               # random other placements, usually bad ones
+danger = 0.15           # share of games starting from danger boards
+explore = 0.03          # share of random placements while playing
+depth = 5               # the placement itself and four more pieces
+beam = 16
+# training
+epochs = 12
+minibatch = 192         # positions, each with top + other placements
+lr = 1e-4
+lr_end = 1e-5
+ranking = 1.0           # weight of the differences between placements of one position
+huber_beta = 0.5
+grad_clip = 1.0

@@ -7,7 +7,7 @@ import pytest
 from agents import make_agent
 from agents.beam import landing_features, select_landing
 from engine import board as B
-from engine.match import Match
+from engine.match import Match, new_players
 from engine.pieces import CELLS, KIND
 
 NAMES = ("random", "classic", "attacker", "beam3", "planner")
@@ -89,3 +89,12 @@ def test_attacker_takes_tetris_and_spin():
 def test_unknown_agent():
     with pytest.raises(ValueError):
         make_agent("nope")
+
+
+def test_tetrio8_is_tetrio4_with_a_beam_of_32():
+    players = new_players(3)
+    named, spelled = make_agent("tetrio8"), make_agent("search5x32:models/tetrio4.npz")
+    for agent in (named, spelled):
+        agent.reset(3)
+    assert named.choose(players, 0).tolist() == spelled.choose(players, 0).tolist()
+    assert named.beam == 32 and named.depth == 5

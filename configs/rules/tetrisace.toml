@@ -1,0 +1,12 @@
+# Rules of the TetrisAce browser arena (https://github.com/realnoob007/TetrisAce): plain SRS, only T-spins count
+all_spin = false
+b2b = [0, 1]
+surge_from = 0
+perfect_clear = 0
+combo = [0, 0, 1, 1, 2, 2, 3, 3, 4]
+
+[attack]  # for clearing 0, 1, 2, 3, 4 lines
+normal = [0, 0, 1, 2, 4]
+mini = [0, 2, 4, 6, 4]        # every T-spin counts as full
+full = [0, 2, 4, 6, 4]
+full_other = [0, 0, 0, 0, 0]

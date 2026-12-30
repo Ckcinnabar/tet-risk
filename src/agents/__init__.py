@@ -16,6 +16,7 @@ from .baselines import (AttackerWeights, ClassicWeights, choose_attacker, choose
 from .beam import choose_beam
 from .planner import PlannerWeights, choose_planner
 
+ALIASES = {"tetrio8": f"search5x32:{Path(__file__).resolve().parents[2] / 'models' / 'tetrio4.npz'}"}  # same network as tetrio4
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs" / "agents"
 _AGENT_SALT = 0x5EEDC0DE  # keeps agent randomness apart from the piece and garbage RNGs
 
@@ -87,6 +88,7 @@ AGENTS = {"random": Random, "classic": Classic, "attacker": Attacker, "beam3": B
 
 
 def make_agent(name, rules="tetrio"):
+    name = ALIASES.get(name, name)
     if isinstance(rules, str):
         rules = load_rules(rules)
     if name.startswith("net:"):
@@ -96,5 +98,5 @@ def make_agent(name, rules="tetrio"):
         from .search import SearchAgent
         return SearchAgent.parse(rules, name)
     if name not in AGENTS:
-        raise ValueError(f"Unknown agent: {name} (available: {', '.join(AGENTS)}, net:MODEL_FILE, or search5x16:MODEL_FILE)")
+        raise ValueError(f"Unknown agent: {name} (available: {', '.join([*AGENTS, *ALIASES])}, net:MODEL_FILE, or search5x16:MODEL_FILE)")
     return AGENTS[name](rules)

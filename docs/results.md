@@ -3,7 +3,7 @@
 All experiments, including those that did not work.
 
 - Every number comes from **validation seeds** (5,000,000 onward). The final test seeds have not been used.
-- Each piece sequence is played twice with the seats swapped. Scores are for the agent on the left; draws and unfinished games count as half. Intervals are 95% bootstrap intervals over sequences.
+- Each piece sequence is played twice with the seats swapped. We later found that the two games of a pair are identical with the sides exchanged, because both sides get the same pieces and garbage holes and no agent depends on its seat. The number of distinct games is therefore half the number listed. Win rates and intervals do not change. Scores are for the agent on the left; draws and unfinished games count as half. Intervals are 95% bootstrap intervals over sequences.
 - Unless stated otherwise, games were cut off at 400 turns. Later evaluations play to a decision.
 - Each configuration was trained with **one seed** (0), so differences between runs may include training noise.
 - `planner` has hand-set weights that were never tuned.
@@ -38,8 +38,27 @@ Played to a decision, 1,000 sequences (2,000 games) each, seeds 5000000–500099
 | 5 pieces vs `planner` | 2000–0 | 100% | 100–100% |
 | 5 pieces vs 2 pieces | 586–14 | 97.7% | 95.7–99.3% |
 | 5 pieces vs 3 pieces | 470–130 | 78.3% | 73.7–83.0% |
+| 5 pieces, beam 32 vs beam 16 | 394–206 | 65.7% | 60.3–71.0% |
+
+`tetrio8` is the name for the strongest setup, `search5x32:models/tetrio4.npz`. It is the unchanged `tetrio4` network with a wider search, not a newly trained model.
 
 **This is by far the largest improvement in the project**, and it needed no training. These results are reported apart from the network without search, which remains the answer to the project's main question. `planner` searches only three pieces and is untuned.
+
+## Against Flex 132 from TetrisAce
+
+Flex 132 is the closed-source agent in the [TetrisAce Offline Duel SDK 1.0.0](https://github.com/realnoob007/TetrisAce/releases/tag/sdk-v1.0.0), run locally as its terms allow. Both sides see five previews and place one piece per turn, so speed does not matter. Swapping seats replays the identical game, so each game uses its own seed (from 5000000). All games were played to a decision, with no draws.
+
+| Agent | Rules | Wins–losses | Win rate | 95% interval |
+| --- | --- | --- | ---: | --- |
+| `tetrio8` | `tetrio` | 94–6 | 94.0% | 89.0–98.0% |
+| `tetrio4`, 5 pieces, beam 16 | `tetrio` | 548–52 | 91.3% | 89.0–93.5% |
+| `tetrio7`, 5 pieces, beam 16 | `tetrio` | 501–99 | 83.5% | 80.5–86.5% |
+| `tetrio4`, no search | `tetrio` | 13–587 | 2.2% | 1.2–3.5% |
+| `tetrio4`, 5 pieces, beam 16 | `tetrisace` | 92–8 | 92.0% | 86.0–97.0% |
+
+- On the 100 seeds that `tetrio8` played, `tetrio4` with beam 16 also won 94. These games do not separate the two.
+- Flex was not necessarily built for these rules. It only accepts 20 rows; above that, or when it finds no placement, `planner` moves for it.
+- Under `tetrisace`, our kicks could not reach 1.6% of the placements Flex chose, and the nearest one was used instead, which may cost it some games. Under `tetrio` this happened three times in about 210,000 moves.
 
 ## `tetrio5`: seeing the opponent (40.0M pieces, commit `a8e0063`)
 
@@ -94,6 +113,30 @@ The boards were added because `tetrio5` seemed slow to clear lines when its stac
 Each cell covers 66–91 positions, so small differences mean little. Clearing more often is also not the same as playing better: `tetrio4` with look-ahead clears less often than `planner` and still beat it 2000–0.
 
 **No clear gain.** `tetrio6` may clear more when its stack is high, but it did not win more. `tetrio4`, `tetrio5`, and `tetrio6` all score about 60% against `planner`. `tetrio4` with five-piece look-ahead remains the strongest agent.
+
+## `tetrio7`: learning the look-ahead scores (failed, commit `1227e33`)
+
+An attempt to put look-ahead into the network itself. A fixed teacher, `tetrio4` with five-piece look-ahead (beam 16), graded six placements in each of 60,000 positions: the four `tetrio4` liked best and two random others. The student started from `tetrio4` and learned those grades from 50,000 positions; the other 10,000, from separate games, were held out (all from seeds 3,000,000–3,119,999, not the validation seeds). Grading took 26 minutes and each training run under 20 seconds.
+
+Three learning rates were tried, and the epoch with the lowest held-out loss of grade was kept. The best was `3e-4`, epoch 5. It was chosen before any match was played.
+
+| Held-out measure | `tetrio4` | `tetrio7` |
+| --- | ---: | ---: |
+| Average grade lost by following the network | 0.0471 | 0.0447 |
+| Same choice as the teacher among the six | 48.0% | 48.9% |
+
+Played to a decision, without look-ahead:
+
+| Matchup | Games | Wins–losses | Win rate | 95% interval |
+| --- | ---: | --- | ---: | --- |
+| `tetrio7` vs `tetrio4` | 2,000 | 596–1404 | 29.8% | 27.0–32.7% |
+| Learning rate `3e-5` vs `tetrio4` | 400 | 140–260 | 35.0% | 28.5–42.0% |
+
+**It became weaker**, so the planned match with look-ahead on both sides was not played.
+
+- **It did not learn to choose better.** When all placements were allowed instead of the six graded ones, the teacher scored its choices the same as those of `tetrio4` (difference −0.001 ± 0.005 in 1,104 positions).
+- **More training did not help.** Compared with 12 epochs at `3e-4`, 30 epochs at `1e-3` had a lower error in the differences between placements on training positions (0.095 against 0.125) but a higher one on held-out positions (0.145 against 0.137).
+- **A likely reason for the losses:** a grade assumes the next four pieces are placed as well as the search would place them. A player that does not search cannot follow such plans, so it overrates risky boards. This explanation has not been tested.
 
 ## `tetrio5-s2`: training while looking ahead (failed, commit `f104f4d`)
 

@@ -1,4 +1,5 @@
-"""Practice boards for training: T-spin Doubles/Triples that are ready or missing a few cells, some with B2B active.
+"""Practice boards for training: T-spin Doubles/Triples that are ready or missing a few cells, some with B2B active,
+and tall boards full of garbage where one side has to dig itself out.
 
 They change only where a game starts, not the rules or reward. Evaluation always starts from an empty board.
 """
@@ -6,6 +7,7 @@ They change only where a game starts, not the rules or reward. Evaluation always
 import numpy as np
 
 from engine.board import FULL_ROW, HEIGHT, WIDTH
+from engine.match import _receive
 
 
 def tspin_board(rng, ready):
@@ -76,3 +78,42 @@ def prime(player, rng, opener, triple):
     if rng.random() < 0.5:
         player["b2b"] = rng.integers(1, 8)
     player["pieces"] = opener  # not an opening, so opener double cancelling does not apply
+
+
+def danger_board(rng):
+    """A stack 12-18 rows high: batches of garbage with a few uneven rows on top. Returns the same as tspin_board."""
+    b = np.zeros(HEIGHT, dtype=np.int64)
+    top = int(rng.integers(12, 19))
+    garbage = top - int(rng.integers(2, 6))
+    y = 0
+    while y < garbage:
+        size = min(garbage - y, int(rng.integers(1, 9)))
+        b[y:y + size] = FULL_ROW & ~(1 << int(rng.integers(WIDTH)))
+        y += size
+    level = int(rng.integers(0, top - garbage + 1))
+    levels = []
+    for _ in range(WIDTH):
+        level = min(top - garbage, max(0, level + int(rng.integers(-1, 2))))
+        levels.append(level)
+    tallest = int(rng.integers(WIDTH))  # reaches the top without holes, so no row is empty
+    levels[tallest] = top - garbage
+    for x, level in enumerate(levels):
+        for y in range(garbage, garbage + level):
+            if x == tallest or rng.random() > 0.05:  # the rest become holes
+                b[y] |= 1 << x
+    for y in range(garbage, top):
+        if b[y] == FULL_ROW:
+            b[y] &= ~(1 << ((tallest + int(rng.integers(1, WIDTH))) % WIDTH))
+    return b, garbage
+
+
+def endanger(players, rng, opener):
+    """Start a game with one random side in danger. The other side is in danger too half of the time, otherwise empty."""
+    first = int(rng.integers(2))
+    for side in (first, 1 - first) if rng.random() < 0.5 else (first,):
+        player = players[side]
+        player["board"], player["g_rows"] = danger_board(rng)
+        if rng.random() < 0.5:  # more garbage is on its way
+            _receive(player, int(rng.integers(1, 5)))
+    for player in players:
+        player["pieces"] = opener

@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from agents.encode import BASE, COUNT, NAMES, encode_state, expand
+from agents.encode import BASE, COUNT, NAMES, encode_state, expand, expand_one
 from engine import board as B
 from engine.match import Match, new_players
 from engine.pieces import KIND
@@ -114,3 +114,31 @@ def test_expand_describes_state_before_garbage_enters():
     assert f["pending"] == 0 and f["opp_pending"] == pytest.approx(3 / 20)
     other = dict(zip(NAMES, x[0].tolist()))
     assert other["pending"] == pytest.approx(1 / 20) and f["b2b"] > 0 == other["b2b"]
+
+
+def test_opponent_view_shows_the_threat():
+    """The network sees the largest attack the opponent could make now, and it matches the engine."""
+    players = new_players(0)
+    rival = players[1]
+    rival["board"][:4] = 0b0111111111
+    rival["board"][4] = 1
+    rival["queue"][0], rival["queue"][1] = KIND["O"], KIND["S"]
+    calm = dict(zip(NAMES, expand(players, PARAMS)[3][0].tolist()))
+    assert calm["opp_threat"] == 0 and calm["opp_ready_rows"] == 1
+    rival["hold"], rival["b2b"], rival["g_rows"] = KIND["I"], 6, 0
+    offsets, _, attack, x = expand(players, PARAMS)
+    f = dict(zip(NAMES, x[0].tolist()))
+    assert f["opp_threat"] == pytest.approx(attack[offsets[1]:].max() / 10) and f["opp_threat"] >= 0.5
+    assert f["opp_hold_I"] == f["opp_sees_i"] == f["opp_current_O"] == f["opp_next_S"] == 1
+    assert f["opp_b2b"] == 0.5 and f["opp_surge"] == pytest.approx(5 / 20)
+    assert f["opp_height9"] == 0 and f["opp_height0"] == pytest.approx(5 / 20)
+
+
+def test_single_seat_expansion_matches_the_batch():
+    m = Match(4)
+    m.players["b2b"] = 3, 7
+    offsets, moves, attack, x = expand(m.players, PARAMS)
+    for side in (0, 1):
+        part = slice(offsets[side], offsets[side + 1])
+        one = expand_one(m.players[side], m.players[1 - side], PARAMS)
+        assert all(np.array_equal(a, b[part]) for a, b in zip(one, (moves, attack, x)))

@@ -9,7 +9,7 @@ from numba import njit, prange
 
 from engine.board import FULL_ROW, HEIGHT, WIDTH, clear_lines, fits, full_garbage, lock
 from engine.match import PREVIEW, bag_rest
-from engine.pieces import KINDS, I
+from engine.pieces import KINDS, I, T
 from engine.placements import SPAWN_X, SPAWN_Y, enumerate_turn
 from engine.rules import B2B, COMBO, OUT, score, settle, stored_surge
 
@@ -31,6 +31,14 @@ BASE = len(NAMES)  # early models use only these; always append new features so 
 ROWS = 24
 NAMES += [f"cell{y}_{x}" for y in range(ROWS) for x in range(WIDTH)]
 NAMES += [f"later{i}_{k}" for i in range(PREVIEW - 2) for k in KINDS]
+WHOLE = len(NAMES)  # models that see the whole board but only the height and incoming garbage of the opponent
+RIVAL_NAMES = (
+    ["opp_threat", "opp_b2b", "opp_surge", "opp_combo", "opp_holes", "opp_ready_rows", "opp_sees_i",
+     "opp_spin_t", "opp_sees_t", "opp_garbage_rows"]
+    + [f"opp_height{x}" for x in range(WIDTH)]
+    + [f"opp_hold_{k}" for k in KINDS] + [f"opp_current_{k}" for k in KINDS] + [f"opp_next_{k}" for k in KINDS]
+)
+NAMES += RIVAL_NAMES
 COUNT = len(NAMES)
 MAX_MOVES = 320
 
@@ -42,6 +50,27 @@ def _bits(v):
         v &= v - 1
         n += 1
     return n
+
+
+@njit(cache=True)
+def _wells(b, h):
+    """Depth of the deepest well and rows (up to 4) missing only the well cell."""
+    # check every well and keep the best, so mirrored boards agree
+    depth = ready = 0
+    for x in range(WIDTH):
+        left = h[x - 1] if x > 0 else 99
+        right = h[x + 1] if x < WIDTH - 1 else 99
+        d = min(left, right) - h[x]
+        if d <= 0:
+            continue
+        depth = max(depth, d)
+        rows = 0
+        for y in range(h[x], min(HEIGHT, h[x] + 4)):
+            if b[y] != FULL_ROW & ~(1 << x):
+                break
+            rows += 1
+        ready = max(ready, rows)
+    return depth, ready
 
 
 @njit(cache=True)
@@ -72,21 +101,7 @@ def encode(b, hold, queue, first, b2b, combo, pending, rest, opp_height, opp_pen
     bump = 0
     for x in range(WIDTH - 1):
         bump += abs(h[x + 1] - h[x])
-    # check every well and keep the best, so mirrored boards agree
-    depth = ready = 0
-    for x in range(WIDTH):
-        left = h[x - 1] if x > 0 else 99
-        right = h[x + 1] if x < WIDTH - 1 else 99
-        d = min(left, right) - h[x]
-        if d <= 0:
-            continue
-        depth = max(depth, d)
-        rows = 0
-        for y in range(h[x], min(HEIGHT, h[x] + 4)):
-            if b[y] != FULL_ROW & ~(1 << x):
-                break
-            rows += 1
-        ready = max(ready, rows)
+    depth, ready = _wells(b, h)
     current, following = queue[first], queue[first + 1]
     has_i = hold == I or current == I or following == I
     out[n] = top / 20
@@ -118,7 +133,7 @@ def encode(b, hold, queue, first, b2b, combo, pending, rest, opp_height, opp_pen
         n += 1
     out[n] = lines[hold] / 3 if hold >= 0 else 0
     out[n + 1] = lines[current] / 3
-    out[n + 2] = lines[following] / 3
+    out[n + 2] = lines[following] / 3 if following >= 0 else 0
     out[n + 3] = min(b2b, 12) / 12
     out[n + 4] = min(stored_surge(params, b2b), 40) / 20
     out[n + 5] = params.b2b[min(b2b, len(params.b2b) - 1)] / 3
@@ -135,7 +150,8 @@ def encode(b, hold, queue, first, b2b, combo, pending, rest, opp_height, opp_pen
     if hold >= 0:
         out[n + hold] = 1
     out[n + 7 + current] = 1
-    out[n + 14 + following] = 1
+    if following >= 0:  # -1 marks a piece beyond the preview (search only)
+        out[n + 14 + following] = 1
     for i in range(first + 2, PREVIEW + 1):
         out[n + 21 + queue[i]] += 0.5
     for kind in range(7):
@@ -158,8 +174,52 @@ def encode_state(board, hold, queue, first, b2b, combo, pending, rest, opp_heigh
 
 
 @njit(cache=True)
-def _fill(p, rival, moves, params, attacks, features):
-    """Attack and features of every candidate for one seat."""
+def view_rival(p, moves, params):
+    """What an opponent facing player p sees of them. moves are all placements p could make now."""
+    view = np.zeros(COUNT - WHOLE, dtype=np.float32)
+    out = np.zeros(OUT, dtype=np.int64)
+    queue, hold = p["queue"], p["hold"]
+    threat = 0  # largest attack p could make this turn, before cancelling
+    for i in range(len(moves)):
+        use, rot, x, y, spin = moves[i]
+        kind = queue[0]
+        if use:
+            kind = queue[1] if hold < 0 else hold
+        b = p["board"].copy()
+        lock(b, kind, rot, x, y)
+        garbage_lines = full_garbage(b, p["g_rows"])
+        lines = clear_lines(b)
+        if lines:
+            score(params, kind, lines, spin, garbage_lines, p["b2b"], p["combo"], not b.any(), out)
+            threat = max(threat, out[:B2B].sum())
+    h = heights(p["board"])
+    view[0] = min(threat, 20) / 10
+    view[1] = min(p["b2b"], 12) / 12
+    view[2] = min(stored_surge(params, p["b2b"]), 40) / 20
+    view[3] = min(p["combo"], 12) / 12
+    view[4] = min(holes_and_cover(p["board"], h)[0], 40) / 20
+    view[5] = _wells(p["board"], h)[1] / 4
+    view[7] = spin_lines(p["board"], T, params.all_spin) / 3
+    view[9] = p["g_rows"] / 20
+    for i in range(-1, PREVIEW + 1):
+        kind = hold if i < 0 else queue[i]
+        if kind == I:
+            view[6] = 1
+        if kind == T:
+            view[8] = 1
+    for x in range(WIDTH):
+        view[10 + x] = h[x] / 20
+    n = 10 + WIDTH
+    if hold >= 0:
+        view[n + hold] = 1
+    view[n + 7 + queue[0]] = 1
+    view[n + 14 + queue[1]] = 1
+    return view
+
+
+@njit(cache=True)
+def _fill(p, rival, moves, seen, params, attacks, features):
+    """Attack and features of every candidate for one seat. seen is view_rival of the opponent."""
     rest = bag_rest(p)
     pending = p["g_amount"].sum()
     rival_pending = rival["g_amount"].sum()
@@ -185,6 +245,7 @@ def _fill(p, rival, moves, params, attacks, features):
         encode(b, hold, queue, first, out[B2B], out[COMBO], left, rest,
                rival_height, rival_pending + parts.sum(), p["g_rows"] - garbage_lines, opener,
                params, features[i])
+        features[i, WHOLE:] = seen
 
 
 @njit(cache=True, parallel=True)
@@ -211,11 +272,19 @@ def expand(players, params):
     moves = np.empty((total, 5), dtype=np.int64)
     attacks = np.empty(total, dtype=np.int64)
     features = np.empty((total, COUNT), dtype=np.float32)
+    seen = np.empty((seats, COUNT - WHOLE), dtype=np.float32)
+    for s in prange(seats):
+        seen[s] = view_rival(players[s], buffer[s, :counts[s]], params)
     for s in prange(seats):
         a, z = offsets[s], offsets[s + 1]
         moves[a:z] = buffer[s, :counts[s]]
-        _fill(players[s], players[s ^ 1], moves[a:z], params, attacks[a:z], features[a:z])
+        _fill(players[s], players[s ^ 1], moves[a:z], seen[s ^ 1], params, attacks[a:z], features[a:z])
     return offsets, moves, attacks, features
+
+
+@njit(cache=True)
+def look_at(p, params):
+    return view_rival(p, enumerate_turn(p["board"], p["queue"][0], p["hold"], p["queue"][1], params.all_spin), params)
 
 
 @njit(cache=True)
@@ -224,5 +293,5 @@ def expand_one(p, rival, params):
     moves = enumerate_turn(p["board"], p["queue"][0], p["hold"], p["queue"][1], params.all_spin)
     attacks = np.empty(len(moves), dtype=np.int64)
     features = np.empty((len(moves), COUNT), dtype=np.float32)
-    _fill(p, rival, moves, params, attacks, features)
+    _fill(p, rival, moves, look_at(rival, params), params, attacks, features)
     return moves, attacks, features

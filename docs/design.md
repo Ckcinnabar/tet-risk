@@ -88,7 +88,11 @@ The network scores the state after the agent's own lock, clear, and cancelling, 
 
 The agent plays the placement that maximizes `0.05 × attack + V(resulting state)`.
 
+- **Opponent input (41 more, `versus` and `danger`):** the largest attack the opponent could make this turn, chain, surge, combo, board shape, and pieces.
+
 New features are always appended after the existing ones, so older models keep loading.
+
+**Looking ahead.** `search5x16:MODEL_FILE` places five pieces ahead with a beam of 16 and scores the final states with the same network, adding the discounted attack along the way. It uses only visible information: pieces beyond the preview are treated as probabilities, garbage holes are guessed, and the opponent is assumed to stand still. It works with any trained model.
 
 ## Training
 
@@ -99,6 +103,8 @@ New features are always appended after the existing ones, so older models keep l
 **Opponents.** In 75% of games the current network plays itself. In 25% it plays one of the 12 most recent snapshots, whose side is not trained on. A snapshot is saved every 20 updates.
 
 **Practice boards.** At first, 25% of games start from random T-spin setups, 40% of them Triples. The share falls linearly to zero halfway through training. Practice boards change only the starting state, and evaluation always starts from an empty board.
+
+**Danger boards** (`configs/train/danger.toml`). Another 25% of games start with one side, or half of the time both sides, on a stack 12–18 rows high made of garbage batches and a few uneven rows, sometimes with more garbage on its way. The aim is to practise digging out and to learn how bad such boards are. The share falls linearly to zero at 80% of training. There is no reward for surviving or clearing lines.
 
 | Parameter | Value |
 | --- | --- |
@@ -127,7 +133,6 @@ Games are simulated on the CPU with Numba. The large network runs on the GPU.
 
 ## Planned work
 
-- Beam search at decision time with the trained network, comparing depths of 1, 3, and 5 pieces
 - Tuning `planner` for the current rules
 - At least three training seeds per configuration
 - Ablations: B2B rules and features, drop-only placements, no snapshots, linear model, attack reward

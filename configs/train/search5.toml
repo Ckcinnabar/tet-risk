@@ -1,0 +1,9 @@
+# Overrides for continuing a finished run with look-ahead: --config search5 --parent RUN
+search_depth = 5        # pieces both sides look ahead when choosing training moves
+search_beam = 8
+lr_start = 3e-4
+lr_end = 5e-5
+explore_start = 0.0
+explore_end = 0.0
+primed_start = 0.0
+milestones = [500_000, 1_000_000, 2_000_000]

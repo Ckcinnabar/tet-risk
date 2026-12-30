@@ -6,12 +6,12 @@ import pytest
 import torch
 
 from agents import make_agent
-from agents.encode import BASE, COUNT, expand
+from agents.encode import BASE, COUNT, WHOLE, expand
 from engine.board import FULL_ROW
 from engine.match import new_players
 from engine.pieces import CELLS, T
 from engine.placements import FULL, enumerate_piece
-from train.starts import triple_board, tspin_board
+from train.starts import danger_board, triple_board, tspin_board
 from train.targets import FINISHED, RUNNING, TRUNCATED, td_targets
 from train.trainer import Trainer, load_train_config, run
 
@@ -91,11 +91,11 @@ def test_extend_continues_with_final_schedule(tmp_path):
         run(tmp_path / "b", SMALL, 1, batch, extend=batch, quiet=True)
 
 
-@pytest.mark.parametrize("whole_board", (False, True))
+@pytest.mark.parametrize("view", ("summary", "board", "opponent"))
 @pytest.mark.parametrize("device", ("cpu", GPU))
-def test_exported_agent_matches_training_network(tmp_path, whole_board, device):
-    t = Trainer({**SMALL, "whole_board": whole_board, "device": device, "snapshot_every": 1}, 2)
-    assert t.net[0].in_features == (COUNT if whole_board else BASE)
+def test_exported_agent_matches_training_network(tmp_path, view, device):
+    t = Trainer({**SMALL, "whole_board": view != "summary", "see_opponent": view == "opponent", "device": device, "snapshot_every": 1}, 2)
+    assert t.net[0].in_features == {"summary": BASE, "board": WHOLE, "opponent": COUNT}[view]
     for _ in range(3):
         t.update(10_000)
     t.save_model(tmp_path / "m.npz")
@@ -177,3 +177,70 @@ def test_practice_boards_fade_out(tmp_path):
     for g in range(6):
         t._new_game(g)
     assert not t.primed.any()
+
+
+@pytest.mark.parametrize("device", ("cpu", GPU))
+def test_training_with_look_ahead_continues_a_run(tmp_path, device):
+    base = {**SMALL, "see_opponent": True, "device": device}
+    first = run(tmp_path / "a", base, 1, 2_000, quiet=True)
+    config = {**base, "search_depth": 2, "search_beam": 4, "snapshot_every": 1, "snapshot_games": 0.5}
+    start = Trainer(config, 1)
+    second = run(tmp_path / "b", config, 1, 3_000, quiet=True, parent=tmp_path / "a")
+    begin = np.load(tmp_path / "b" / "models" / f"{0:010d}.npz")
+    assert np.array_equal(begin["w0"], first.net[0].weight.detach().cpu().numpy().T)
+    assert not np.array_equal(begin["w0"], start.net[0].weight.detach().cpu().numpy().T)
+    assert second.pieces >= 3_000 and not torch.equal(first.net[0].weight, second.net[0].weight)
+    half = run(tmp_path / "c", config, 1, 3_000, quiet=True, parent=tmp_path / "a", stop_after=1)
+    assert half.pieces < 3_000
+    resumed = run(tmp_path / "c", resume=True, quiet=True)
+    assert all(torch.equal(a, b) for a, b in zip(resumed.net.parameters(), second.net.parameters()))
+
+
+def test_danger_boards_are_tall_playable_and_have_no_full_rows():
+    rng = np.random.default_rng(0)
+    for _ in range(500):
+        b, garbage = danger_board(rng)
+        assert not (b == FULL_ROW).any()
+        assert 12 <= np.flatnonzero(b).max() + 1 <= 18 and (b[:np.flatnonzero(b).max() + 1] != 0).all()
+        assert all(int(row).bit_count() == 9 for row in b[:garbage]) and garbage >= 7
+        assert all(len(enumerate_piece(b, kind, True)) for kind in range(7))
+
+
+def test_danger_games_put_one_or_both_sides_in_danger_and_fade_out():
+    total = 6 * 2 * 12 * 10
+    config = {**SMALL, "primed_start": 0, "danger_start": 1.0, "danger_until": 0.8}
+    t = Trainer(config, 0)
+    assert t.primed.all() and (t.players["pieces"] == t.rules.params.opener).all()
+    seen = set()
+    for _ in range(20):
+        for g in range(6):
+            t._new_game(g)
+            tall = (t.players["board"][g][:, 11] != 0)
+            seen.add(tuple(tall.tolist()))
+            assert not t.players["dead"][g].any()
+            assert (t.players["g_rows"][g][~tall] == 0).all() and (t.players["g_count"][g][~tall] == 0).all()
+    assert seen == {(True, False), (False, True), (True, True)}
+    rows = [t.update(total) for _ in range(10)]
+    assert [r["danger_share"] for r in rows] == pytest.approx([max(0, 1 - i / 8) for i in range(10)])
+    for g in range(6):
+        t._new_game(g)
+    assert not t.primed.any() and (t.players["board"] == 0).all()
+
+
+def test_danger_and_tspin_shares_are_shares_of_all_games():
+    t = Trainer({**SMALL, "primed_start": 0.25, "danger_start": 0.25, "danger_until": 0.8}, 0)
+    tall = tspin = 0
+    for _ in range(4000):
+        t._new_game(0)
+        high = (t.players["board"][0][:, 11] != 0).any()
+        tall += high
+        tspin += t.primed[0] and not high
+    assert tall / 4000 == pytest.approx(0.25, abs=0.03) and tspin / 4000 == pytest.approx(0.25, abs=0.03)
+
+
+def test_danger_run_resumes_exactly(tmp_path):
+    config = {**SMALL, "danger_start": 0.5, "danger_until": 0.8}
+    whole = run(tmp_path / "a", config, 1, 3_000, quiet=True)
+    run(tmp_path / "b", config, 1, 3_000, quiet=True, stop_after=5)
+    again = run(tmp_path / "b", resume=True, quiet=True)
+    assert all(torch.equal(a, b) for a, b in zip(again.net.parameters(), whole.net.parameters()))

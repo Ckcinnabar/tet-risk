@@ -13,12 +13,14 @@ import torch
 from numba import njit, prange
 from torch import nn
 
-from agents.encode import BASE, COUNT, expand
+from agents.encode import BASE, COUNT, WHOLE, expand
 from agents.net import save_model
+from agents.search import search_many
+from engine.board import WIDTH
 from engine.match import PLAYER, new_players, step_kernel
 from engine.rules import INFO_SIZE, load_rules
 
-from .starts import prime
+from .starts import endanger, prime
 from .targets import FINISHED, RUNNING, TRUNCATED, td_targets
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,7 +73,9 @@ class Trainer:
         torch.manual_seed(seed)
         self.rng = np.random.default_rng(seed)
         self.device = torch.device(config.get("device", "cpu"))
-        self.inputs = COUNT if config.get("whole_board", False) else BASE
+        self.inputs = WHOLE if config.get("whole_board", False) else BASE
+        if config.get("see_opponent", False):
+            self.inputs = COUNT  # includes the whole board
         self.net = make_net(self.inputs, config["hidden"]).to(self.device)
         self.optimizer = torch.optim.Adam(self.net.parameters(), lr=config["lr_start"])
         self.loss = nn.SmoothL1Loss(beta=config["huber_beta"])
@@ -85,6 +89,7 @@ class Trainer:
         self.guest = np.zeros(n, dtype=np.int64)
         self.primed = np.zeros(n, dtype=bool)  # games started from a practice board; excluded from statistics
         self.primed_share = config.get("primed_start", 0)
+        self.danger_share = config.get("danger_start", 0)
         for g in range(n):
             self._new_game(g)
 
@@ -102,6 +107,9 @@ class Trainer:
         if self.primed[g]:
             for player in self.players[g]:
                 prime(player, self.rng, self.rules.params.opener, self.config["primed_triple"])
+        elif self.danger_share and self.rng.random() < self.danger_share / (1 - self.primed_share):
+            self.primed[g] = True
+            endanger(self.players[g], self.rng, self.rules.params.opener)
         self.turns[g] = 0
         self.rival[g] = -1
         if self.pool and self.rng.random() < self.config["snapshot_games"]:
@@ -145,11 +153,19 @@ class Trainer:
         explore = self._between("explore", total)
         if self.primed_share:  # practice boards fade linearly, reaching zero at primed_until
             self.primed_share = max(0.0, c["primed_start"] * (1 - self._progress(total) / c["primed_until"]))
+        if self.danger_share:
+            self.danger_share = max(0.0, c["danger_start"] * (1 - self._progress(total) / c["danger_until"]))
         for t in range(length):
             offsets, moves, attack, features = expand(self.players.reshape(-1), self.rules.params)
             features = features[:, :self.inputs]
             v, owner = self._values(features, offsets)
-            pick = _best(c["attack_reward"] * attack + v, offsets)
+            if c.get("search_depth", 1) > 1:
+                holes = self.rng.integers(0, WIDTH, (2 * n, c["search_depth"]))
+                pick = offsets[:-1] + search_many(
+                    self.players.reshape(-1), self.rules.params, lambda x, at: self._values(x[:, :self.inputs], at)[0],
+                    c["attack_reward"], c["gamma"], c["search_depth"], c["search_beam"], holes)
+            else:
+                pick = _best(c["attack_reward"] * attack + v, offsets)
             wander = (self.rng.random(2 * n) < explore) & (owner < 0)
             for s in np.flatnonzero(wander):
                 pick[s] = self.rng.integers(offsets[s], offsets[s + 1])
@@ -226,7 +242,7 @@ class Trainer:
             "b2b_longest": stats["b2b_longest"], "games": stats["games"],
             "mean_turns": stats["turns"] / max(1, stats["games"]),
             "truncated": stats["truncated"] / max(1, stats["games"]),
-            "primed_share": self.primed_share,
+            "primed_share": self.primed_share, "danger_share": self.danger_share,
         }
 
     def _snapshot(self):
@@ -249,6 +265,7 @@ class Trainer:
             "players": self.players.tobytes(), "turns": self.turns.tolist(),
             "rival": self.rival.tolist(), "guest": self.guest.tolist(),
             "primed": self.primed.tolist(), "primed_share": self.primed_share,
+            "danger_share": self.danger_share,
         }
 
     def restore(self, state):
@@ -262,6 +279,7 @@ class Trainer:
         self.rng.bit_generator.state = state["rng"]
         torch.set_rng_state(state["torch_rng"])
         self.primed_share = state["primed_share"]
+        self.danger_share = state.get("danger_share", 0)
         self.pieces, self.updates, self.started = state["pieces"], state["updates"], state["started"]
         self.players = np.frombuffer(state["players"], dtype=PLAYER).reshape(-1, 2).copy()
         self.turns, self.rival, self.guest = (np.array(state[k]) for k in ("turns", "rival", "guest"))
@@ -275,10 +293,11 @@ def git_commit():
 
 
 def run(directory, config=None, seed=0, total=3_000_000, resume=False, stop_after=None, quiet=False,
-        extend=0):
+        extend=0, parent=None):
     """Train up to total pieces. Writes config.json, log.jsonl, state.pt, and models/.
 
     extend: extra pieces when resuming. Schedules such as the learning rate still use the original total and then stay at their final value.
+    parent: run directory whose network and optimizer to start from. Its pieces are not counted.
     """
     directory = Path(directory)
     if resume:
@@ -303,8 +322,14 @@ def run(directory, config=None, seed=0, total=3_000_000, resume=False, stop_afte
             raise FileExistsError(f"{directory} already holds a run; choose another name or use --resume")
         (directory / "models").mkdir(parents=True, exist_ok=True)
         info = {"config": config, "seed": seed, "pieces": total, "commit": git_commit()}
+        if parent:
+            info["parent"] = str(parent)
         (directory / "config.json").write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
         trainer = Trainer(config, seed)
+        if parent:
+            state = torch.load(Path(parent) / "state.pt", weights_only=True, map_location="cpu")
+            trainer.net.load_state_dict(state["net"])
+            trainer.optimizer.load_state_dict(state["optimizer"])
         trainer.save_model(directory / "models" / f"{0:010d}.npz")
     marks = [m for m in config["milestones"] if trainer.pieces < m < total]
     start, begin = time.perf_counter(), trainer.pieces

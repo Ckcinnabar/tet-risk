@@ -10,7 +10,9 @@ The question behind the project: **can a value network that learns only from sel
 
 ## Results
 
-The strongest configuration is a network with three layers of 512 units, trained on 40 million pieces. It took about 71 minutes on a laptop with an RTX 3060.
+### Without search
+
+The strongest network has three layers of 512 units and was trained on 40 million pieces. It took about 71 minutes on a laptop with an RTX 3060.
 
 | Matchup | Wins–losses | Win rate | 95% interval |
 | --- | --- | ---: | --- |
@@ -21,7 +23,21 @@ The strongest configuration is a network with three layers of 512 units, trained
 Each matchup is 1,000 piece sequences played twice with the seats swapped, always to a decision.
 
 - The reward contains only attack and the outcome. T-spins, B2B, and Tetrises get no bonus of their own.
-- A larger network, T-spin Triple practice boards, and 10 million extra pieces gave **no clear improvement**. All experiments, including those that failed, are in [docs/results.md](docs/results.md).
+- A larger network, T-spin Triple practice boards, 10 million extra pieces, a view of the opponent's board (`tetrio5`), and practice on dangerous boards (`tetrio6`) gave **no clear improvement**. None of them scored above `tetrio4`'s 60.3% against the planner.
+
+### Looking five pieces ahead
+
+The same `tetrio4` network, with no further training, becomes far stronger when a beam search tries the visible pieces first and the network scores the final boards. A move takes about 61 ms on one CPU thread.
+
+| Matchup | Wins–losses | Win rate |
+| --- | --- | ---: |
+| `tetrio4`, 5 pieces vs `tetrio4` without search | 1994–6 | **99.7%** |
+| `tetrio4`, 5 pieces vs `planner` | 2000–0 | **100%** |
+| `tetrio4`, 5 pieces vs 3 pieces | 470–130 | 78.3% |
+
+This is the strongest agent in the project. It is reported separately because the question above is about play without search. Training while looking ahead was also tried, and it made the network much weaker.
+
+All experiments, including those that failed, are in [docs/results.md](docs/results.md).
 
 **Limitations.** Each configuration was trained with a single seed, and the planner's weights are hand-set and untuned, so this does not show that reinforcement learning beats planning in general. The game is turn-based with both sides at equal speed, so the results do not carry over to real-time play or to human opponents. The input features include hand-designed detection of spin opportunities. All numbers come from validation seeds; the final test seeds have not been used.
 
@@ -42,13 +58,19 @@ Watch the trained agent play in your browser:
 uv run python -m eval.record net:models/tetrio4.npz planner --seeds 6000000 --open
 ```
 
+Add look-ahead to any trained model (`search5x16` means five pieces, beam width 16):
+
+```sh
+uv run python -m eval.record search5x16:models/tetrio4.npz planner --seeds 6000000 --open
+```
+
 Evaluate two agents against each other:
 
 ```sh
 uv run python -m eval net:models/tetrio4.npz planner --pairs 100
 ```
 
-Available agents are `random`, `classic`, `attacker`, `beam3`, `planner`, and `net:MODEL_FILE`.
+Available agents are `random`, `classic`, `attacker`, `beam3`, `planner`, `net:MODEL_FILE`, and `search5x16:MODEL_FILE`.
 
 Train your own, then build a replay page of its progress:
 

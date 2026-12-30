@@ -28,6 +28,91 @@ Played to a decision, 1,000 sequences (2,000 games) each, seeds 5000000–500099
 
 `tetrio4-50M` continues `tetrio4` from 40.0M to 50.0M pieces with a fixed learning rate of 1e-4, no exploration, and no practice boards.
 
+## Looking ahead with the trained network
+
+`search5x16` is a beam search that places five pieces (beam width 16) and scores the final states with the unchanged `tetrio4` network. It sees only the preview, treats later pieces as probabilities, guesses garbage holes, and assumes the opponent stands still. A move takes about 61 ms on one CPU thread (95th percentile 76 ms), against 1.2 ms without search. All games were played to a decision on seeds from 5000000.
+
+| Matchup, all with `tetrio4` | Wins–losses | Win rate | 95% interval |
+| --- | --- | ---: | --- |
+| 5 pieces vs no search | 1994–6 | 99.7% | 99.3–100% |
+| 5 pieces vs `planner` | 2000–0 | 100% | 100–100% |
+| 5 pieces vs 2 pieces | 586–14 | 97.7% | 95.7–99.3% |
+| 5 pieces vs 3 pieces | 470–130 | 78.3% | 73.7–83.0% |
+
+**This is by far the largest improvement in the project**, and it needed no training. These results are reported apart from the network without search, which remains the answer to the project's main question. `planner` searches only three pieces and is untuned.
+
+## `tetrio5`: seeing the opponent (40.0M pieces, commit `a8e0063`)
+
+Same settings as `tetrio4`, plus 41 inputs about the opponent: the largest attack they could make this turn, chain, surge, combo, board shape, and pieces. The reward is unchanged. 2,000 games each, played to a decision, no search:
+
+| Matchup | Wins–losses | Win rate | 95% interval |
+| --- | --- | ---: | --- |
+| vs `tetrio4` | 946–1054 | 47.3% | 44.2–50.4% |
+| vs `planner` | 1202–798 | 60.1% | 57.1–63.1% |
+
+To see whether it reacts to danger, 1,077 positions were given two constructed opponents with the same height and incoming garbage, one harmless and one about to attack. `tetrio4` cannot tell them apart. `tetrio5` changed its move in 29.2% of positions; facing danger it chose less attack (0.46 lines per move instead of 0.59) and rated its position lower (0.86 instead of 1.36).
+
+**It reacts to the opponent, but it is not stronger.**
+
+## `tetrio5` with look-ahead
+
+Beam 16, both sides searching to the same depth. Depth 1 is no look-ahead.
+
+| Matchup | Depth | Games | Wins–losses | Win rate | 95% interval |
+| --- | ---: | ---: | --- | ---: | --- |
+| `tetrio5` vs `tetrio4` | 1 | 2,000 | 946–1054 | 47.3% | 44.2–50.4% |
+| `tetrio5` vs `tetrio4` | 3 | 600 | 264–336 | 44.0% | 38.3–49.7% |
+| `tetrio5` vs `tetrio4` | 5 | 600 | 258–342 | 43.0% | 37.3–48.7% |
+
+Against `tetrio5` without look-ahead, 200 games each: depth 3 won 194–6 (97.0%, 93.0–100%) and depth 5 won 200–0.
+
+**`tetrio4` is stronger when both look ahead.** Each network was trained once, so this does not show whether seeing the opponent is itself harmful.
+
+## `tetrio6`: practising on dangerous boards (40.0M pieces, commit `b904491`)
+
+Same settings as `tetrio5`, plus danger boards: at first 25% of games start with one or both sides on a stack 12–18 rows high made mostly of garbage, falling linearly to zero at 80% of training. The reward is unchanged. Training took about 65 minutes. Played to a decision:
+
+| Matchup | Look-ahead | Games | Wins–losses | Win rate | 95% interval |
+| --- | --- | ---: | --- | ---: | --- |
+| vs `tetrio4` | none | 2,000 | 956–1044 | 47.8% | 44.7–50.9% |
+| vs `tetrio5` | none | 2,000 | 986–1014 | 49.3% | 46.2–52.4% |
+| vs `planner` | none | 2,000 | 1196–804 | 59.8% | 56.7–62.8% |
+| vs `tetrio4` | both 5 pieces | 444 of 600 planned | 204–240 | 45.9% | 39.6–52.7% |
+
+The last match was stopped early by choice, after its running score had been seen, so treat it as provisional.
+
+The boards were added because `tetrio5` seemed slow to clear lines when its stack was high. On the same 500 positions, this is how often each agent cleared a line when it could:
+
+| Own height | `tetrio4` | `tetrio5` | `tetrio6` | `planner` | `tetrio4`, 5 pieces | `tetrio5`, 5 pieces | `tetrio6`, 5 pieces |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0–5 | 39% | 32% | 33% | 56% | 27% | 27% | 33% |
+| 6–9 | 40% | 40% | 43% | 53% | 37% | 31% | 38% |
+| 10–12 | 49% | 51% | 56% | 67% | 43% | 46% | 47% |
+| 13–15 | 60% | 54% | 54% | 60% | 46% | 47% | 48% |
+| 16 or more | 66% | 55% | 64% | 63% | 52% | 48% | 49% |
+
+Each cell covers 66–91 positions, so small differences mean little. Clearing more often is also not the same as playing better: `tetrio4` with look-ahead clears less often than `planner` and still beat it 2000–0.
+
+**No clear gain.** `tetrio6` may clear more when its stack is high, but it did not win more. `tetrio4`, `tetrio5`, and `tetrio6` all score about 60% against `planner`. `tetrio4` with five-piece look-ahead remains the strongest agent.
+
+## `tetrio5-s2`: training while looking ahead (failed, commit `f104f4d`)
+
+Continues `tetrio5` for 3.0M pieces with both sides choosing moves by a two-piece search (beam 8), no exploration, and no practice boards. It took 46 minutes. 800 games each, both sides searching two pieces with beam 8:
+
+| Matchup | Wins–losses | Win rate | 95% interval |
+| --- | --- | ---: | --- |
+| `tetrio5-s2` vs `tetrio5` | 48–752 | 6.0% | 3.8–8.5% |
+| `tetrio5-s2` vs `tetrio4` | 46–754 | 5.8% | 3.5–8.0% |
+
+**It became much weaker**, already after 0.5M pieces (8 wins in 60 games) and also without search (8 wins in 60 games). The network had lost much of its ability to tell good boards from bad ones:
+
+| Same positions | `tetrio5` | `tetrio5-s2` |
+| --- | ---: | ---: |
+| Change in value per extra hole | −0.087 | −0.028 |
+| Gap between the best and worst placement | 1.04 | 0.47 |
+
+A likely reason is that the search avoids bad boards, so training no longer contains them, while the search still relies on the network to reject them. This explanation has not been tested.
+
 ## Engine
 
 | Check | Result |

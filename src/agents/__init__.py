@@ -92,6 +92,9 @@ def make_agent(name, rules="tetrio"):
     if name.startswith("net:"):
         from .net import NetAgent
         return NetAgent(rules, name[4:])
+    if name.startswith("search"):
+        from .search import SearchAgent
+        return SearchAgent.parse(rules, name)
     if name not in AGENTS:
-        raise ValueError(f"Unknown agent: {name} (available: {', '.join(AGENTS)}, or net:MODEL_FILE)")
+        raise ValueError(f"Unknown agent: {name} (available: {', '.join(AGENTS)}, net:MODEL_FILE, or search5x16:MODEL_FILE)")
     return AGENTS[name](rules)

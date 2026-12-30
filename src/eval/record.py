@@ -99,7 +99,7 @@ def write_page(games, out, training=None):
 
     def embed(value):
         return json.dumps(value, separators=(",", ":"), ensure_ascii=False).replace("</", "<\\/")
-    out = Path(out)
+    out = Path(out).resolve()
     out.parent.mkdir(parents=True, exist_ok=True)
     page = page.replace(TRAINING_SLOT, embed(training)).replace(SLOT, embed(games))
     out.write_text(page, encoding="utf-8")

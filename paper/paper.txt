@@ -33,7 +33,7 @@
 \maketitle
 
 \begin{abstract}
-We study whether a reinforcement learning agent that performs no search can beat an attack-aware planning opponent in a two-player falling-block game. We implement a versus engine with a bitmask board that follows a community reproduction of the TETR.IO (TETRA LEAGUE) rules, including spins, back-to-back (B2B) clears, surge, combos, and garbage. A value network evaluates afterstates and is trained by self-play with TD($\lambda$). The reward contains only attack lines and the game outcome; no technique receives a dedicated bonus. In paired matches of 2,000 games played to completion, a network with three layers of 512 units, trained on about 40 million pieces, wins 60.3\% of games (95\% interval 57.3--63.3\%) against a three-piece beam search. Three further changes, however, gave no clear improvement: practice boards containing T-spin Triples that fade out during training, a larger network that also sees the full board and preview order, and 10 million additional training pieces. The larger network wins only 52.1\% (49.0--55.2\%) against the smaller one. None of the final models played a T-spin Triple in the empty-board games for which we recorded spin details. We also document a design flaw that removes the outcome signal from self-play: when both sides share a random seed, games become exact mirrors. Because each configuration was trained with a single seed and the planner's weights are untuned, we do not claim that reinforcement learning is superior to planning.
+We study whether a reinforcement learning agent that performs no search can beat an attack-aware planning opponent in a two-player falling-block game. We implement a versus engine with a bitmask board that follows a community reproduction of the TETR.IO (TETRA LEAGUE) rules, including spins, back-to-back (B2B) clears, surge, combos, and garbage. A value network evaluates afterstates and is trained by self-play with TD($\lambda$). The reward contains only attack lines and the game outcome; no technique receives a dedicated bonus. In paired matches of 2,000 games played to completion, a network with three layers of 512 units, trained on about 40 million pieces, wins 60.3\% of games (95\% interval 57.3--63.3\%) against a three-piece beam search. Further changes to training gave no clear improvement: practice boards containing T-spin Triples, a larger network that also sees the full board and preview order, 10 million additional pieces, a detailed view of the opponent, and practice on dangerous boards. Search at decision time, by contrast, helped greatly. A beam search that places five pieces and scores the final states with the same network, without further training, wins 1,994 of 2,000 games against the network alone and all 2,000 against the planner. Training with a two-piece search in the loop made the network much weaker. We also document a design flaw that removes the outcome signal from self-play: when both sides share a random seed, games become exact mirrors. Because each configuration was trained with a single seed and the planner's weights are untuned, we do not claim that reinforcement learning is superior to planning.
 \end{abstract}
 
 \begin{IEEEkeywords}
@@ -46,13 +46,14 @@ Single-player falling-block games have long served as a testbed for approximate 
 
 Modern versus rules also reward specific techniques. A T-spin Double, in which a T piece is rotated into a slot, clears only two lines but sends as much as a four-line clear. Consecutive difficult clears earn a B2B bonus, and consecutive clears of any kind build a combo that multiplies the attack. These techniques usually take several pieces to prepare, which makes them a suitable test of whether a one-step evaluation can learn long-term planning.
 
-Our main question is: \textbf{can a value network learned purely through self-play, with no search at decision time, beat a planning opponent?} We also examine whether the agent learns T-spins and B2B maintenance without a dedicated reward.
+Our main question is: \textbf{can a value network learned purely through self-play, with no search at decision time, beat a planning opponent?} We also examine whether the agent learns T-spins and B2B maintenance without a dedicated reward. We then ask, as a separate question, how much the same network gains when it is combined with search.
 
 Our contributions are:
 \begin{enumerate}
 \item A reproducible versus engine with TETR.IO-style spin detection, B2B, surge, combos, and garbage, checked against an independent implementation and 9,984 reference cases.
 \item A self-play training pipeline based on afterstate values and TD($\lambda$), whose reward contains only attack and outcome.
 \item A paired evaluation with swapped seats and a sequence-level bootstrap, including a full report of the changes that did not work.
+\item A measurement of how much look-ahead adds to a value network trained without it, and a report of a failed attempt to train with search in the loop.
 \item Documentation of mirror synchronization in self-play, and of agents that can execute a T-spin Triple but do not set one up on their own.
 \end{enumerate}
 
@@ -60,7 +61,7 @@ Our contributions are:
 
 \runin{Learning and control in falling-block games.} The offline version of the game is computationally hard \cite{demaine2003}. Many controllers score placements with a linear combination of hand-crafted board features, whose weights can be tuned with the cross-entropy method \cite{szita2006,thiery2009b}. Thiery and Scherrer review the design and evaluation of such controllers \cite{thiery2009a}, and Gabillon et al.\ show that approximate dynamic programming can also perform well \cite{gabillon2013}. This work focuses on the single-player game, unlike the two-player setting studied here.
 
-\runin{Self-play and temporal-difference learning.} TD($\lambda$) updates estimates using the difference between successive predictions \cite{sutton1988}. TD-Gammon trained a value network through self-play and reached a very high level in backgammon \cite{tesauro1995}; like our agent, it scores the positions that result from its moves. AlphaZero combines self-play with tree search \cite{silver2018}. Our approach is closer to TD-Gammon in that it uses no search at decision time.
+\runin{Self-play and temporal-difference learning.} TD($\lambda$) updates estimates using the difference between successive predictions \cite{sutton1988}. TD-Gammon trained a value network through self-play and reached a very high level in backgammon \cite{tesauro1995}; like our agent, it scores the positions that result from its moves. AlphaZero combines self-play with tree search \cite{silver2018}. Our training is closer to TD-Gammon, and our main agents use no search at decision time. Section~\ref{sec:search} adds a beam search to the trained network.
 
 \runin{Planning-based programs.} TetrisAce \cite{tetrisace} is an open-source planning program for falling-block games. We port its placement evaluation and beam search as one baseline and implement a separate planning opponent that accounts for attack.
 
@@ -166,6 +167,8 @@ The basic input has 82 features. They describe column heights, holes and their c
 
 The small network has two layers of 128 ReLU units and 27,265 parameters. The large network has three layers of 512 units. Its input adds the 240 cells of the bottom 24 rows and the order of the third to fifth preview pieces (21 inputs), for a total of 343 inputs and 701,953 parameters. The output layer of both networks is initialized to zero.
 
+Models R5 and R6 add 41 inputs about the opponent to the large network, for a total of 384 inputs and 722,945 parameters. These inputs describe the largest attack the opponent could make this turn, B2B, combo, surge, column heights, holes, ready rows, spin opportunities, garbage rows, and the hold, current, and next pieces.
+
 \subsection{Self-Play}
 
 Training runs 256 games in parallel and collects 32 turns per update. In 75\% of new games the current network plays itself, and in 25\% it plays a past snapshot, whose data are not used for training. A snapshot is saved every 20 updates and the most recent 12 are kept.
@@ -175,6 +178,8 @@ Training runs 256 games in parallel and collects 32 turns per update. In 75\% of
 \subsection{Practice Boards}
 
 To expose the agent to rare situations early, some training games start from randomly generated T-spin boards (Fig.~\ref{fig:boards}). Half of them are ready to use and half are missing a few cells. This changes only the starting state, not the rules or the reward. Every evaluation game starts from an empty board, except in the dedicated test of Section~\ref{sec:tst}.
+
+\runin{Danger boards.} R6 also uses a second kind of practice board. At first, 25\% of games start with one side, or half of the time both sides, on a stack 12 to 18 rows high. The stack consists of garbage batches with a few uneven rows on top, and sometimes more garbage is pending. The share falls linearly to zero at 80\% of training. The aim is to practice digging out; surviving and clearing lines earn no reward of their own.
 
 \begin{figure}[!t]
 \centering
@@ -202,6 +207,18 @@ To expose the agent to rare situations early, some training games start from ran
 \label{fig:boards}
 \end{figure}
 
+\subsection{Look-Ahead Search}
+\label{sec:search}
+
+A trained network can also score the leaves of a search. For a sequence of $d$ placements with attack rewards $r_0,\dots,r_{d-1}$ that ends in afterstate $s'_{d-1}$, the score is
+\begin{equation}
+\sum_{k=0}^{d-1}\gamma^{k} r_k+\gamma^{d-1}V_\theta(s'_{d-1}).
+\label{eq:search}
+\end{equation}
+A beam search keeps the 16 best partial sequences at each depth and plays the first placement of the best complete one. With $d=1$ it reduces to \eqref{eq:policy}.
+
+The search uses only visible information. Pieces beyond the preview enter the features as probabilities, the hole positions of pending garbage are guessed, and the opponent is assumed to stand still. When the hold slot is empty, the search places at most four pieces.
+
 \section{Baselines and Evaluation}
 
 \subsection{Baselines}
@@ -218,7 +235,7 @@ To expose the agent to rare situations early, some training games start from ran
 
 Each piece sequence is played twice with the seats swapped. A win, draw, and loss score 1, 0.5, and 0. We compute 95\% intervals with 10,000 bootstrap resamples \cite{efron1979}, using the piece sequence as the resampling unit. Training, validation, and final testing use disjoint seed ranges. \textbf{All results in this paper come from validation seeds; the final test seeds have not been used.}
 
-Earlier evaluations stopped at 400 turns and counted unfinished games as draws. For the main results (Table~\ref{tab:main}) we removed this limit and played every game to completion, using 1,000 sequences, or 2,000 games, per matchup.
+Earlier evaluations stopped at 400 turns and counted unfinished games as draws. For the main results (Table~\ref{tab:main}) we removed this limit and played every game to completion, using 1,000 sequences, or 2,000 games, per matchup. The later experiments with R5, R6, and look-ahead were also played to completion.
 
 Besides the win rate, we measure output as attack per piece (APP) and record four-line clears, T-spins, the B2B continuation rate, holes, and height, so that a high win rate cannot hide a deterioration in play style. The B2B continuation rate is the fraction of difficult clears that directly extend an existing B2B chain.
 
@@ -238,6 +255,9 @@ R2 & $2\times128$ & 40.0M & 25\% for the first 18.0M pieces (Doubles only), then
 R3 & $2\times128$ & 40.0M & 25\%, decreasing linearly to 0 at 20M; 40\% are Triples \\
 R4 & $3\times512$ & 40.0M & As R3; adds full board and preview order \\
 R4+ & $3\times512$ & 50.0M & R4 continued without practice boards at learning rate $10^{-4}$ \\
+R5 & $3\times512$ & 40.0M & As R3; adds the opponent inputs to R4 \\
+R5-S & $3\times512$ & 43.0M & R5 continued for 3.0M pieces with a two-piece search in the loop, without practice boards \\
+R6 & $3\times512$ & 40.0M & As R5, plus 25\% danger boards, decreasing linearly to 0 at 32M \\
 \bottomrule
 \end{tabular}
 \end{table*}
@@ -412,6 +432,68 @@ No final model in Table~\ref{tab:style} played a T-spin Triple. The final versio
 
 To separate failure to execute from failure to prepare, we gave the agents boards that were already set up. Table~\ref{tab:tst} shows that they can execute a Triple on many of these boards, although the rate falls as practice boards are phased out. This suggests that the difficulty lies more in building the required shape from an empty board than in recognizing the final placement. Declining a Triple is not necessarily a mistake, because another placement may have a higher estimated value. We have not analyzed the cost of declining.
 
+\subsection{Seeing the Opponent and Practicing Under Danger}
+
+\begin{table}[!t]
+\centering
+\caption{R5 and R6 without search, 2,000 games per matchup played to completion.}
+\label{tab:later}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+Matchup & Wins--losses & Win rate & 95\% interval \\
+\midrule
+R5 vs R4 & 946--1054 & 47.3\% & 44.2--50.4\% \\
+R5 vs \planner{} & 1202--798 & 60.1\% & 57.1--63.1\% \\
+\midrule
+R6 vs R4 & 956--1044 & 47.8\% & 44.7--50.9\% \\
+R6 vs R5 & 986--1014 & 49.3\% & 46.2--52.4\% \\
+R6 vs \planner{} & 1196--804 & 59.8\% & 56.7--62.8\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+R5 was meant to learn when to attack and when to defend. To test whether it reacts to the opponent, we took 1,077 positions and constructed two opponents with equal height and pending garbage, one harmless and one about to attack. R4 cannot distinguish them. R5 changed its placement in 29.2\% of positions; facing the dangerous opponent, it chose less attack (0.46 instead of 0.59 lines per placement) and rated its position lower (0.86 instead of 1.36). It therefore reacts to the threat, but Table~\ref{tab:later} shows that this did not make it stronger.
+
+R6 was motivated by the observation that R5 seemed slow to clear lines when its stack was high. On 91 positions with a stack of at least 16 rows where a clear was possible, R4, R5, and R6 cleared lines in 66\%, 55\%, and 64\% of cases. This sample is too small to establish a difference, and R6 did not win more games. R4, R5, and R6 all score about 60\% against \planner{}.
+
+\subsection{Look-Ahead}
+
+\begin{table}[!t]
+\centering
+\caption{Effect of look-ahead with beam width 16. The number after the model is the number of pieces placed by the search; 1 means no search. All games were played to completion.}
+\label{tab:search}
+\footnotesize
+\begin{tabular}{lrrr}
+\toprule
+Matchup & Wins--losses & Win rate & 95\% interval \\
+\midrule
+R4 (5) vs R4 (1) & 1994--6 & \textbf{99.7\%} & 99.3--100\% \\
+R4 (5) vs \planner{} & 2000--0 & \textbf{100\%} & 100--100\% \\
+R4 (5) vs R4 (2) & 586--14 & 97.7\% & 95.7--99.3\% \\
+R4 (5) vs R4 (3) & 470--130 & 78.3\% & 73.7--83.0\% \\
+\midrule
+R5 (3) vs R5 (1) & 194--6 & 97.0\% & 93.0--100\% \\
+R5 (5) vs R5 (1) & 200--0 & 100\% & 100--100\% \\
+\midrule
+R5 (3) vs R4 (3) & 264--336 & 44.0\% & 38.3--49.7\% \\
+R5 (5) vs R4 (5) & 258--342 & 43.0\% & 37.3--48.7\% \\
+R6 (5) vs R4 (5)$^{*}$ & 204--240 & 45.9\% & 39.6--52.7\% \\
+\bottomrule
+\multicolumn{4}{l}{$^{*}$Stopped after 444 of 600 planned games.}
+\end{tabular}
+\end{table}
+
+Look-ahead is by far the largest improvement we found (Table~\ref{tab:search}), and it required no training. Each additional level still helps: five pieces win 78.3\% against three. A bootstrap interval of zero width, as in the matches without a loss, only reflects that every sampled sequence was won. A five-piece decision takes about 61~ms on one CPU thread, compared with 1.2~ms without search.
+
+R4 is stronger than R5 when both look ahead. With one training run each, this does not show that seeing the opponent is harmful in itself. The match between R6 and R4 was stopped early by choice after its running score had been seen, so it is provisional.
+
+\subsection{Training with Search in the Loop}
+
+R5-S continued R5 for 3.0 million pieces while both sides chose their placements with a two-piece search of beam width 8. It used no exploration, and its learning rate fell from $3\times10^{-4}$ to $5\times10^{-5}$. In 800 games per matchup, with both sides searching two pieces at beam width 8, it won only 6.0\% (3.8--8.5\%) against R5 and 5.8\% (3.5--8.0\%) against R4. The loss of strength was already visible after 0.5 million pieces and also appeared without search, each time with 8 wins in 60 games.
+
+On the same positions, the estimated value dropped by 0.087 per additional hole for R5 but by only 0.028 for R5-S, and the gap between the best and worst placement shrank from 1.04 to 0.47. The network had partly lost its ability to tell good boards from bad ones. One possible reason is that the search avoids bad boards, so they disappear from the training data, while the search still relies on the network to reject them. We have not tested this explanation.
+
 \subsection{Computational Cost}
 
 \begin{table}[!t]
@@ -432,13 +514,15 @@ CNN, 4 layers, 64 channels & 9.35 & -- \\
 \end{tabular}
 \end{table}
 
-All experiments ran on a laptop with 20 CPU threads and an RTX 3060 Laptop GPU (6~GB). With the small network, most of the time is spent on CPU simulation and a GPU helps little overall. The network with three layers of 512 units benefits clearly (Table~\ref{tab:speed}). Training on 40 million pieces took about 84 minutes for R3 on the CPU and about 71 minutes for R4 with the GPU. The convolutional networks were timed only and have not been trained.
+All experiments ran on a laptop with 20 CPU threads and an RTX 3060 Laptop GPU (6~GB). With the small network, most of the time is spent on CPU simulation and a GPU helps little overall. The network with three layers of 512 units benefits clearly (Table~\ref{tab:speed}). Training on 40 million pieces took about 84 minutes for R3 on the CPU and about 71 minutes for R4 with the GPU. R6 took about 65 minutes. The convolutional networks were timed only and have not been trained.
 
 \section{Discussion}
 
 \runin{Does the agent beat the planner?} In our setting, R2 and R4 both win more than half of their games against \planner{} without search. However, the planner's weights were set by hand under the earlier rules and never tuned for the new ones, and it searches only three pieces. The results show that the learned agents beat \emph{this} planner, not that reinforcement learning is better than planning in general.
 
-\runin{Why did several changes not help?} Neither a different practice-board schedule, a larger network, nor longer training clearly improved on R2. One possible explanation is that the bottleneck is neither network capacity nor information, but the fact that decisions compare only the states that follow a single placement. The value function must then carry all of the planning needed for Triples and long B2B chains. This remains a hypothesis. Too little training, too little exploration, and variation between training seeds are other possible causes.
+\runin{Why did several changes not help?} Neither a different practice-board schedule, a larger network, longer training, a view of the opponent, nor danger boards clearly improved the agent. One possible explanation is that the bottleneck is neither network capacity nor information, but the fact that decisions compare only the states that follow a single placement. The value function must then carry all of the planning. The large gain from look-ahead with an unchanged network is consistent with this explanation but does not prove it. Too little training, too little exploration, and variation between training seeds are other possible causes.
+
+\runin{Is the comparison with search fair?} The searching agent sees five pieces ahead and \planner{} only three, with a narrower beam and untuned weights. The 2,000--0 result therefore shows how much this network gains from search, not that a learned evaluation is better than a hand-written one at equal search effort. It also does not answer our main question, which concerns play without search.
 
 \runin{Rules shape strategy.} Under the earlier rules the agent mostly repeated small spins, while under the TETR.IO-style rules four-line clears again became a major source of attack. The agent does optimize the objective it is given, so reproducing the rules faithfully matters as much as improving the algorithm.
 
@@ -449,7 +533,7 @@ All experiments ran on a laptop with 20 CPU threads and an RTX 3060 Laptop GPU (
 \begin{itemize}
 \item Each configuration has a single training seed, so the effect of a configuration cannot be separated from training randomness. The reported intervals reflect sampling of games only, not variation between training runs.
 \item \planner{} is untuned and does not represent the upper limit of planning methods.
-\item Some comparisons change several factors at once, such as R1 versus R2 and R3 versus R4.
+\item Some comparisons change several factors at once, such as R1 versus R2, R3 versus R4, and R5 versus R5-S.
 \item All results use validation seeds, which were reused to examine different models. The final test has not been run.
 \item The environment is turn-based with equal speed on both sides, and the rule values are unofficial. Results do not translate directly into strength on TETR.IO or against humans.
 \item The features include hand-designed detection of spin opportunities, and some runs use practice boards. The agents therefore do not discover these techniques entirely from scratch.
@@ -457,11 +541,11 @@ All experiments ran on a laptop with 20 CPU threads and an RTX 3060 Laptop GPU (
 
 \section{Future Work}
 
-The next step is to combine the trained value network with beam search, so that the agent actually places the previewed pieces, and to compare search depths of 1, 3, and 5 pieces in terms of win rate, T-spin Triples, and B2B. If search helps, the values it produces could serve as training targets. In addition, \planner{} should be tuned, the main configurations repeated with at least three training seeds, and a single evaluation run on the held-out test seeds. Other planned experiments remove the B2B features, restrict the agent to straight drops, remove past snapshots, and vary the attack reward.
+Because look-ahead helps so much, the next step is to use it as a teacher: a fixed network with five-piece search would score many placements of each position, including bad ones, and a network without search would learn to predict those scores. This differs from R5-S, which learned only from the placements the search chose. Whether the resulting network is also stronger when combined with search is an open question. The effect of a wider beam and the play style of the searching agent, including its use of T-spin Triples, should also be measured. In addition, \planner{} should be tuned, the main configurations repeated with at least three training seeds, and a single evaluation run on the held-out test seeds. Other planned experiments remove the B2B features, restrict the agent to straight drops, remove past snapshots, and vary the attack reward.
 
 \section{Conclusion}
 
-We built a versus falling-block engine and a self-play training pipeline whose reward contains only attack and outcome. The resulting agents use T-spins, four-line clears, and combos without any search. The best point estimate comes from a network with three layers of 512 units, which won 60.3\% of 2,000 games against a three-piece beam search. Adding Triple practice boards, enlarging the network, and training on 10 million more pieces produced no clearly detectable improvement, and no final model played a T-spin Triple in the empty-board games for which we recorded spin details. These results suggest testing multi-piece search at decision time before spending more on the same kind of training.
+We built a versus falling-block engine and a self-play training pipeline whose reward contains only attack and outcome. The resulting agents use T-spins, four-line clears, and combos without any search. The best point estimate comes from a network with three layers of 512 units, which won 60.3\% of 2,000 games against a three-piece beam search. Triple practice boards, a larger network, 10 million more pieces, a view of the opponent, and danger boards produced no clearly detectable improvement. Placing five pieces ahead with the same network, however, won 1,994 of 2,000 games against the network alone and every game against the planner. Training with search in the loop failed in our one attempt. In this project, search at decision time was worth far more than additional training of the same kind.
 
 \section*{Acknowledgment}
 The SRS+ kick tables and rule values are taken from Triangle.js, and \texttt{beam3} is ported from TetrisAce; both are released under the MIT License. Tetris and TETR.IO are names belonging to their respective owners, with whom this work is not affiliated.
@@ -485,13 +569,16 @@ R2 & \texttt{tetrio2} & \texttt{55593b3} & TETR.IO style \\
 R3 & \texttt{tetrio3} & \texttt{a8f0e1b} & TETR.IO style \\
 R4 & \texttt{tetrio4} & \texttt{7d1edc3} & TETR.IO style \\
 R4+ & \texttt{tetrio4-50M} & \texttt{bf27457} & TETR.IO style \\
+R5 & \texttt{tetrio5} & \texttt{a8e0063} & TETR.IO style \\
+R5-S & \texttt{tetrio5-s2} & \texttt{f104f4d} & TETR.IO style \\
+R6 & \texttt{tetrio6} & \texttt{b904491} & TETR.IO style \\
 \bottomrule
 \end{tabular}
 \end{table}
 
 \begin{table}[!t]
 \centering
-\caption{Training hyperparameters shared by R1--R4.}
+\caption{Training hyperparameters shared by R1--R6. R4+ and R5-S differ as described in the text.}
 \footnotesize
 \begin{tabular}{ll}
 \toprule
